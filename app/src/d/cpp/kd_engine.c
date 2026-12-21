@@ -1,0 +1,1282 @@
+/* SPDX-License-Identifier: GPL-3.0-only */
+/* kd_engine.c -- Metheus-D Anima DiT engine on MediaTek APU (MDLA).
+ *
+ * Design (v4):
+ *   - Opens the device's own libneuronusdk_adapter*.mtk.so at run time using standard Android NDK
+ *     <android/NeuralNetworksTypes.h> enums and NNAPI-shaped C declarations (following Google LiteRT
+ *     litert/vendors/mediatek/neuron_adapter_api.cc, Apache-2.0). No MediaTek headers or binaries are used.
+ *   - 1 compiled FP16 MDLA graph (dynamic weights, L1-SRAM tiled: MLP F=4, SA nh=16/nq=4, CA nh=16/nq=1)
+ *     serves ALL 28 blocks (~528 ms/blk = 14.9 s/step at T=4096, ~456 ms/blk = 12.8 s/step at T=3072 on 9300+).
+ *   - FP16 overflow-free LayerNorm & Q/K RMSNorm via ANEURALNETWORKS_L2_NORMALIZATION (0.11% relL2 vs FP32 across 28 blocks).
+ *   - Automatic exact T=kvalid NO-MASK graph caching (<dir>/kd_anima_t<T>_c<C>[_m]_v4.bin, ~470 KB, restored in ~150 ms).
+ *   - Double-buffered AHardwareBuffer zero-copy weights (2 x 13 buffers <= 24 MB each = 240 MB total DMA):
+ *     background pthread reads & unpacks weights_b<i+1>.f16 into slot (i+1)&1 while MDLA computes block i.
+ *   - Ping-pong AHardwareBuffer activation stream x[0]/x[1] (16 MB each): zero CPU copy between blocks.
+ *   - CPU 4-thread embed ([T,68] @ W_emb^T) and final (FP32 LayerNorm + [T,2048] @ W_fin^T).
+ */
+#include "kd_neuron.h"
+#include "kd_wfmt.h"
+#include <android/hardware_buffer.h>
+#include <android/log.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <jni.h>
+#include <math.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
+
+#define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "KromaD", __VA_ARGS__)
+#define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, "KromaD", __VA_ARGS__)
+
+static double now_ms(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec * 1e3 + t.tv_nsec / 1e6;
+}
+
+static inline uint16_t f2h(float f) { __fp16 h = (__fp16)f; uint16_t u; memcpy(&u, &h, 2); return u; }
+static inline float h2f(uint16_t u) { __fp16 h; memcpy(&h, &u, 2); return (float)h; }
+
+static long long read_mem_avail_mb(void) {
+    FILE *f = fopen("/proc/meminfo", "r");
+    if (!f) return -1;
+    char line[128];
+    long long kb = -1;
+    while (fgets(line, sizeof(line), f)) {
+        if (sscanf(line, "MemAvailable: %lld", &kb) == 1) break;
+    }
+    fclose(f);
+    return kb >= 0 ? kb / 1024 : -1;
+}
+
+static long long read_rss_mb(void) {
+    FILE *f = fopen("/proc/self/status", "r");
+    if (!f) return -1;
+    char line[128];
+    long long kb = -1;
+    while (fgets(line, sizeof(line), f)) {
+        if (sscanf(line, "VmRSS: %lld", &kb) == 1) break;
+    }
+    fclose(f);
+    return kb >= 0 ? kb / 1024 : -1;
+}
+
+static uint64_t hash_f32(const float *p, size_t n) {
+    uint64_t h = 14695981039346656037ULL;
+    const uint32_t *u = (const uint32_t *)p;
+    size_t step = n > 65536 ? n / 16384 : 1;
+    for (size_t i = 0; i < n; i += step) {
+        h ^= (uint64_t)u[i];
+        h *= 1099511628211ULL;
+    }
+    return h ^ (uint64_t)n;
+}
+
+/* Invert kconv.c HMX layout -> standard row-major [N, K] fp16 */
+static void unpack_hmx_fp16(const uint16_t *src, uint16_t *dst, int N, int K) {
+    const int ng = N / 64, kb = K / 32;
+    for (int g = 0; g < ng; g++) {
+        for (int h = 0; h < 2; h++) {
+            const uint16_t *base = src + (size_t)(g * 2 + h) * kb * 1024;
+            for (int c = 0; c < 32; c++) {
+                uint16_t *row = dst + (size_t)(g * 64 + h * 32 + c) * K;
+                const uint16_t *sc = base + 2 * c;
+                for (int k = 0; k < K; k++) {
+                    row[k] = sc[(size_t)(k >> 5) * 1024 + 32 * ((k & 31) & ~1) + (k & 1)];
+                }
+            }
+        }
+    }
+}
+
+/* ---------------- AHardwareBuffer + NeuronMemory helper ---------------- */
+typedef int (*CreateFromAHWB_t)(const AHardwareBuffer *, NeuronMemory **);
+
+typedef struct {
+    AHardwareBuffer *buf;
+    NeuronMemory *mem;
+    size_t bytes;
+} AhwbMem;
+
+static int ahwb_alloc(NeuronAPI *api, CreateFromAHWB_t createAHWB, AhwbMem *m, size_t bytes) {
+    memset(m, 0, sizeof(*m));
+    m->bytes = bytes;
+    if (!createAHWB) return -1;
+    AHardwareBuffer_Desc desc = {0};
+    desc.width = (uint32_t)bytes;
+    desc.height = 1;
+    desc.layers = 1;
+    desc.format = AHARDWAREBUFFER_FORMAT_BLOB;
+    desc.usage = AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN | AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN;
+    int r = AHardwareBuffer_allocate(&desc, &m->buf);
+    if (r != 0 || !m->buf) return r ? r : -2;
+    r = createAHWB(m->buf, &m->mem);
+    if (r != 0 || !m->mem) { AHardwareBuffer_release(m->buf); m->buf = NULL; return r ? r : -3; }
+    return 0;
+}
+
+static void ahwb_free(NeuronAPI *api, AhwbMem *m) {
+    if (m->mem) api->Memory_free(m->mem);
+    if (m->buf) AHardwareBuffer_release(m->buf);
+    memset(m, 0, sizeof(*m));
+}
+
+/* ---------------- Neuron Model Builder ---------------- */
+typedef struct {
+    NeuronAPI *api;
+    NeuronModel *mdl;
+    uint32_t next_id;
+    int err;
+} MBuilder;
+
+static void mb_init(MBuilder *b, NeuronAPI *api) { b->api = api; b->mdl = NULL; b->next_id = 0; b->err = api->Model_create(&b->mdl); }
+static uint32_t mb_t(MBuilder *b, int32_t type, uint32_t nd, const uint32_t *dims) {
+    if (b->err) return 0;
+    NeuronOperandType t = { type, nd, dims, 0.f, 0 };
+    b->err = b->api->Model_addOperand(b->mdl, &t);
+    return b->next_id++;
+}
+static uint32_t mb_tq(MBuilder *b, int32_t type, uint32_t nd, const uint32_t *dims, float scale, int32_t zp) {
+    if (b->err) return 0;
+    NeuronOperandType t = { type, nd, dims, scale, zp };
+    b->err = b->api->Model_addOperand(b->mdl, &t);
+    return b->next_id++;
+}
+static uint32_t mb_f16_2d(MBuilder *b, uint32_t d0, uint32_t d1) { uint32_t d[2] = {d0, d1}; return mb_t(b, ANEURALNETWORKS_TENSOR_FLOAT16, 2, d); }
+static uint32_t mb_f16_3d(MBuilder *b, uint32_t d0, uint32_t d1, uint32_t d2) { uint32_t d[3] = {d0, d1, d2}; return mb_t(b, ANEURALNETWORKS_TENSOR_FLOAT16, 3, d); }
+static uint32_t mb_q8_2d(MBuilder *b, uint32_t d0, uint32_t d1, float sc) { uint32_t d[2] = {d0, d1}; return mb_tq(b, ANEURALNETWORKS_TENSOR_QUANT8_SYMM, 2, d, sc, 0); }
+static uint32_t mb_q16_2d(MBuilder *b, uint32_t d0, uint32_t d1, float sc) { uint32_t d[2] = {d0, d1}; return mb_tq(b, ANEURALNETWORKS_TENSOR_QUANT16_SYMM, 2, d, sc, 0); }
+static uint32_t mb_const_f16_s(MBuilder *b, float val, uint32_t nd) {
+    uint32_t d[4] = {1, 1, 1, 1};
+    uint32_t id = mb_t(b, ANEURALNETWORKS_TENSOR_FLOAT16, nd, d);
+    uint16_t h = f2h(val);
+    if (!b->err) b->err = b->api->Model_setOperandValue(b->mdl, (int32_t)id, &h, 2);
+    return id;
+}
+static uint32_t mb_i32(MBuilder *b, int32_t v) {
+    if (b->err) return 0;
+    NeuronOperandType t = { ANEURALNETWORKS_INT32, 0, NULL, 0.f, 0 };
+    uint32_t id = b->next_id++;
+    b->err = b->api->Model_addOperand(b->mdl, &t);
+    if (!b->err) b->err = b->api->Model_setOperandValue(b->mdl, (int32_t)id, &v, 4);
+    return id;
+}
+static uint32_t mb_bool(MBuilder *b, uint8_t v) {
+    if (b->err) return 0;
+    NeuronOperandType t = { ANEURALNETWORKS_BOOL, 0, NULL, 0.f, 0 };
+    uint32_t id = b->next_id++;
+    b->err = b->api->Model_addOperand(b->mdl, &t);
+    if (!b->err) b->err = b->api->Model_setOperandValue(b->mdl, (int32_t)id, &v, 1);
+    return id;
+}
+static uint32_t mb_f16_scalar(MBuilder *b, float f) {
+    if (b->err) return 0;
+    NeuronOperandType t = { ANEURALNETWORKS_FLOAT16, 0, NULL, 0.f, 0 };
+    uint32_t id = b->next_id++;
+    uint16_t h = f2h(f);
+    b->err = b->api->Model_addOperand(b->mdl, &t);
+    if (!b->err) b->err = b->api->Model_setOperandValue(b->mdl, (int32_t)id, &h, 2);
+    return id;
+}
+static uint32_t mb_i32_1d(MBuilder *b, const int32_t *vals, uint32_t n) {
+    if (b->err) return 0;
+    NeuronOperandType t = { ANEURALNETWORKS_TENSOR_INT32, 1, &n, 0.f, 0 };
+    uint32_t id = b->next_id++;
+    b->err = b->api->Model_addOperand(b->mdl, &t);
+    if (!b->err) b->err = b->api->Model_setOperandValue(b->mdl, (int32_t)id, vals, (size_t)n * 4);
+    return id;
+}
+static void mb_op(MBuilder *b, int32_t op, uint32_t ni, const uint32_t *ins, uint32_t no, const uint32_t *outs) {
+    if (b->err) return;
+    b->err = b->api->Model_addOperation(b->mdl, op, ni, ins, no, outs);
+}
+
+static uint32_t op_bin2(MBuilder *b, int32_t op, uint32_t a, uint32_t c, uint32_t d0, uint32_t d1, uint32_t act) {
+    uint32_t y = mb_f16_2d(b, d0, d1);
+    uint32_t ins[3] = {a, c, act}, outs[1] = {y};
+    mb_op(b, op, 3, ins, 1, outs);
+    return y;
+}
+static uint32_t op_bin3(MBuilder *b, int32_t op, uint32_t a, uint32_t c, uint32_t d0, uint32_t d1, uint32_t d2, uint32_t act) {
+    uint32_t y = mb_f16_3d(b, d0, d1, d2);
+    uint32_t ins[3] = {a, c, act}, outs[1] = {y};
+    mb_op(b, op, 3, ins, 1, outs);
+    return y;
+}
+static uint32_t op_bmm2(MBuilder *b, uint32_t x, uint32_t w, uint32_t M, uint32_t N, uint32_t f0, uint32_t t1) {
+    uint32_t y = mb_f16_2d(b, M, N);
+    uint32_t ins[4] = {x, w, f0, t1}, outs[1] = {y};
+    mb_op(b, ANEURALNETWORKS_BATCH_MATMUL, 4, ins, 1, outs);
+    return y;
+}
+static uint32_t op_quant16(MBuilder *b, uint32_t x_f16, uint32_t M, uint32_t K) {
+    uint32_t q = mb_q16_2d(b, M, K, 128.0f / 32767.0f);
+    uint32_t ins[1] = {x_f16}, outs[1] = {q};
+    mb_op(b, ANEURALNETWORKS_QUANTIZE, 1, ins, 1, outs);
+    return q;
+}
+static uint32_t op_bmm2_w8a16_raw(MBuilder *b, uint32_t x_q16, uint32_t w_q8, uint32_t M, uint32_t N, uint32_t f0, uint32_t t1) {
+    uint32_t yq = mb_q16_2d(b, M, N, 1024.0f / 32767.0f);
+    { uint32_t ins[4] = {x_q16, w_q8, f0, t1}, outs[1] = {yq}; mb_op(b, ANEURALNETWORKS_BATCH_MATMUL, 4, ins, 1, outs); }
+    uint32_t yf = mb_f16_2d(b, M, N);
+    { uint32_t ins[1] = {yq}, outs[1] = {yf}; mb_op(b, ANEURALNETWORKS_DEQUANTIZE, 1, ins, 1, outs); }
+    return yf;
+}
+static uint32_t op_bmm2_w8a16(MBuilder *b, uint32_t x_q16, uint32_t w_q8, uint32_t w_sc, uint32_t M, uint32_t N, uint32_t act, uint32_t f0, uint32_t t1) {
+    uint32_t yf = op_bmm2_w8a16_raw(b, x_q16, w_q8, M, N, f0, t1);
+    return op_bin2(b, ANEURALNETWORKS_MUL, yf, w_sc, M, N, act);
+}
+static uint32_t op_bmm3(MBuilder *b, uint32_t x, uint32_t w, uint32_t B, uint32_t M, uint32_t N, uint32_t ax, uint32_t ay) {
+    uint32_t y = mb_f16_3d(b, B, M, N);
+    uint32_t ins[4] = {x, w, ax, ay}, outs[1] = {y};
+    mb_op(b, ANEURALNETWORKS_BATCH_MATMUL, 4, ins, 1, outs);
+    return y;
+}
+
+/* Read an integer knob from getenv(key) or <dir>/kd_env.txt ("KEY=VALUE" lines) */
+static int kd_read_knob(const char *dir, const char *key, int def_val) {
+    const char *ev = getenv(key);
+    if (ev && ev[0]) return atoi(ev);
+    if (dir && dir[0]) {
+        char p[640], line[256];
+        snprintf(p, sizeof(p), "%s/kd_env.txt", dir);
+        FILE *f = fopen(p, "r");
+        if (f) {
+            size_t klen = strlen(key);
+            while (fgets(line, sizeof(line), f)) {
+                if (strncmp(line, key, klen) == 0 && line[klen] == '=') {
+                    int v = atoi(line + klen + 1);
+                    fclose(f);
+                    return v;
+                }
+            }
+            fclose(f);
+        }
+    }
+    return def_val;
+}
+
+/* Probe whether on-device MDLA supports dynamic W8A16 BATCH_MATMUL (QUANT16_SYMM x QUANT8_SYMM -> QUANT16_SYMM).
+ * Guarded by getSupportedOperationsForDevices + tiny 64x64 compile; returns 1 if safe, 0 -> automatic FP16 fallback. */
+static int kd_probe_w8a16_bmm(NeuronAPI *api, uint32_t l1_kb) {
+    MBuilder b; mb_init(&b, api);
+    uint32_t tx = mb_f16_2d(&b, 16, 64);
+    uint32_t tw = mb_q8_2d(&b, 64, 64, 1.0f / 127.0f);
+    uint32_t f0 = mb_bool(&b, 0), t1 = mb_bool(&b, 1);
+    uint32_t xq = op_quant16(&b, tx, 16, 64);
+    uint32_t yf = op_bmm2_w8a16_raw(&b, xq, tw, 16, 64, f0, t1);
+    uint32_t ins[2] = {tx, tw}, outs[1] = {yf};
+    api->Model_identifyInputsAndOutputs(b.mdl, 2, ins, 1, outs);
+    int r = b.err ? b.err : api->Model_finish(b.mdl);
+    if (r) { if (b.mdl) api->Model_free(b.mdl); LOGI("W8A16 probe: model finish rc=%d -> FP16 fallback", r); return 0; }
+    const NeuronDevice *d = api->mdla;
+    if (api->Model_getSupportedOperationsForDevices) {
+        bool sup[8] = {0};
+        r = api->Model_getSupportedOperationsForDevices(b.mdl, &d, 1, sup);
+        if (r != 0 || !sup[0] || !sup[1] || !sup[2]) {
+            LOGI("W8A16 probe: getSupportedOps rc=%d sup=[%d,%d,%d] -> FP16 fallback", r, (int)sup[0], (int)sup[1], (int)sup[2]);
+            api->Model_free(b.mdl);
+            return 0;
+        }
+    }
+    NeuronCompilation *cmp = NULL;
+    r = api->Compilation_createForDevices(b.mdl, &d, 1, &cmp);
+    if (!r && api->Compilation_setL1MemorySizeKb) api->Compilation_setL1MemorySizeKb(cmp, l1_kb);
+    if (!r) r = api->Compilation_finish(cmp);
+    if (cmp) api->Compilation_free(cmp);
+    api->Model_free(b.mdl);
+    if (r) { LOGI("W8A16 probe: compile rc=%d -> FP16 fallback", r); return 0; }
+    LOGI("W8A16 probe: SUPPORTED on %s (L1=%u KB)", api->mdla_tag, l1_kb);
+    return 1;
+}
+
+/* Quantize unpacked row-major [N, K] fp16 weight into symmetric per-row int8 q[N, K] + fp16 row absmax sc[N] */
+static void kd_quant_mat_f16_to_q8(const uint16_t *src, int8_t *q_dst, uint16_t *sc_dst, int N, int K) {
+    for (int r = 0; r < N; r++) {
+        const uint16_t *sr = src + (size_t)r * K;
+        int8_t *qr = q_dst + (size_t)r * K;
+        float mx = 0.0f;
+        for (int k = 0; k < K; k++) { float a = fabsf(h2f(sr[k])); if (a > mx) mx = a; }
+        if (mx < 1e-8f) mx = 1e-8f;
+        sc_dst[r] = f2h(mx);
+        const float inv = 127.0f / mx;
+        for (int k = 0; k < K; k++) {
+            int iv = (int)lrintf(h2f(sr[k]) * inv);
+            if (iv < -127) iv = -127; else if (iv > 127) iv = 127;
+            qr[k] = (int8_t)iv;
+        }
+    }
+}
+
+static int kd_anima_pick_nq(uint32_t T, uint32_t l1_kb) {
+    if (T < 1024) return 1;
+    const double l1_b = (double)(l1_kb > 0 ? l1_kb : 7168) * 1024.0 * 1.15;
+    if ((double)T * T * 2.0 <= l1_b) return 1;
+    for (int nq = 2; nq <= 8; nq++) {
+        if ((T % (uint32_t)nq) == 0 && (double)(T / (uint32_t)nq) * T * 2.0 <= l1_b) return nq;
+    }
+    return (T >= 2048 && (T % 4) == 0) ? 4 : 1;
+}
+
+/* FP16-overflow-free LayerNorm(x)*sc1 + shf using MDLA L2_NORMALIZATION.
+ * With per-block pre-scale lns (1.0 at b0..b1, 1/32 at b2..b27), stays within 0.02-0.07% relL2
+ * across [5e-4 .. 65504] with zero dx^2 overflow even on b12..b20 sink tokens (|x| > 6000). */
+static uint32_t build_ln_mod(
+    MBuilder *b, uint32_t x, uint32_t shf, uint32_t sc1, uint32_t lns, uint32_t T, uint32_t D,
+    uint32_t act_none, uint32_t ax1, uint32_t kd1, uint32_t ax_neg1, uint32_t c_sqrtd
+) {
+    uint32_t mean = mb_f16_2d(b, T, 1);
+    { uint32_t ins[3] = {x, ax1, kd1}, outs[1] = {mean}; mb_op(b, ANEURALNETWORKS_MEAN, 3, ins, 1, outs); }
+    uint32_t xc = op_bin2(b, ANEURALNETWORKS_SUB, x, mean, T, D, act_none);
+    uint32_t dx = op_bin2(b, ANEURALNETWORKS_MUL, xc, lns, T, D, act_none);
+    uint32_t xl2 = mb_f16_2d(b, T, D);
+    { uint32_t ins[2] = {dx, ax_neg1}, outs[1] = {xl2}; mb_op(b, ANEURALNETWORKS_L2_NORMALIZATION, 2, ins, 1, outs); }
+    uint32_t xn = op_bin2(b, ANEURALNETWORKS_MUL, xl2, c_sqrtd, T, D, act_none);
+    uint32_t xs = op_bin2(b, ANEURALNETWORKS_MUL, xn, sc1, T, D, act_none);
+    return op_bin2(b, ANEURALNETWORKS_ADD, xs, shf, T, D, act_none);
+}
+
+/* FP16-overflow-free Q/K RMSNorm via L2_NORMALIZATION (w pre-multiplied by sqrt(DH) for K, cancel for Q). */
+static uint32_t build_rms3(
+    MBuilder *b, uint32_t x, uint32_t w, uint32_t H, uint32_t L, uint32_t DH,
+    uint32_t act_none, uint32_t ax_neg1, uint32_t c_rmss
+) {
+    uint32_t xs = op_bin3(b, ANEURALNETWORKS_MUL, x, c_rmss, H, L, DH, act_none);
+    uint32_t xl2 = mb_f16_3d(b, H, L, DH);
+    { uint32_t ins[2] = {xs, ax_neg1}, outs[1] = {xl2}; mb_op(b, ANEURALNETWORKS_L2_NORMALIZATION, 2, ins, 1, outs); }
+    return op_bin3(b, ANEURALNETWORKS_MUL, xl2, w, H, L, DH, act_none);
+}
+
+static uint32_t build_rope3(
+    MBuilder *b, uint32_t x, uint32_t cs, uint32_t sn, uint32_t H, uint32_t T,
+    uint32_t act_none, uint32_t i2
+) {
+    uint32_t p0 = mb_f16_3d(b, H, T, 64), p1 = mb_f16_3d(b, H, T, 64);
+    { uint32_t ins[3] = {x, i2, i2}, outs[2] = {p0, p1}; mb_op(b, ANEURALNETWORKS_SPLIT, 3, ins, 2, outs); }
+    uint32_t ca = op_bin3(b, ANEURALNETWORKS_MUL, p0, cs, H, T, 64, act_none);
+    uint32_t sb = op_bin3(b, ANEURALNETWORKS_MUL, p1, sn, H, T, 64, act_none);
+    uint32_t y0 = op_bin3(b, ANEURALNETWORKS_SUB, ca, sb, H, T, 64, act_none);
+    uint32_t sa = op_bin3(b, ANEURALNETWORKS_MUL, p0, sn, H, T, 64, act_none);
+    uint32_t cb = op_bin3(b, ANEURALNETWORKS_MUL, p1, cs, H, T, 64, act_none);
+    uint32_t y1 = op_bin3(b, ANEURALNETWORKS_ADD, sa, cb, H, T, 64, act_none);
+    uint32_t y = mb_f16_3d(b, H, T, 128);
+    { uint32_t ins[3] = {y0, y1, i2}, outs[1] = {y}; mb_op(b, ANEURALNETWORKS_CONCATENATION, 3, ins, 1, outs); }
+    return y;
+}
+
+/* L1-SRAM tiled per-head Attention with optional additive mask [1, 1, TK] (mask_id == 0xFFFFFFFFu for no mask).
+ * Splitting across H=16 heads (and n_qchunks=4 for large SA) keeps each [1, qc_len, TK] score tile inside MDLA's 7 MB L1. */
+static uint32_t build_attn(
+    MBuilder *b, uint32_t q, uint32_t k, uint32_t v, uint32_t mask_id,
+    uint32_t H, uint32_t TQ, uint32_t TK, uint32_t DH, int n_qchunks,
+    uint32_t act_none, uint32_t f0, uint32_t t1, uint32_t beta1, uint32_t ax_neg1,
+    uint32_t perm_102, uint32_t sh_2d, uint32_t i0, uint32_t i1
+) {
+    uint32_t nh_c = mb_i32(b, (int32_t)H);
+    uint32_t qh[16], kh[16], vh[16], oh[17];
+    for (uint32_t h = 0; h < H; h++) {
+        qh[h] = mb_f16_3d(b, 1, TQ, DH);
+        kh[h] = mb_f16_3d(b, 1, TK, DH);
+        vh[h] = mb_f16_3d(b, 1, TK, DH);
+    }
+    { uint32_t ins[3] = {q, i0, nh_c}; mb_op(b, ANEURALNETWORKS_SPLIT, 3, ins, H, qh); }
+    { uint32_t ins[3] = {k, i0, nh_c}; mb_op(b, ANEURALNETWORKS_SPLIT, 3, ins, H, kh); }
+    { uint32_t ins[3] = {v, i0, nh_c}; mb_op(b, ANEURALNETWORKS_SPLIT, 3, ins, H, vh); }
+
+    uint32_t nq_c = (n_qchunks > 1) ? mb_i32(b, n_qchunks) : 0;
+    for (uint32_t h = 0; h < H; h++) {
+        if (n_qchunks <= 1) {
+            uint32_t sc = op_bmm3(b, qh[h], kh[h], 1, TQ, TK, f0, t1);
+            if (mask_id != 0xFFFFFFFFu) sc = op_bin3(b, ANEURALNETWORKS_ADD, sc, mask_id, 1, TQ, TK, act_none);
+            uint32_t pr = mb_f16_3d(b, 1, TQ, TK);
+            { uint32_t ins[3] = {sc, beta1, ax_neg1}, outs[1] = {pr}; mb_op(b, ANEURALNETWORKS_SOFTMAX, 3, ins, 1, outs); }
+            oh[h] = op_bmm3(b, pr, vh[h], 1, TQ, DH, f0, f0);
+        } else {
+            uint32_t qc_len = TQ / (uint32_t)n_qchunks;
+            uint32_t qp[8], op[9];
+            for (int c = 0; c < n_qchunks; c++) qp[c] = mb_f16_3d(b, 1, qc_len, DH);
+            { uint32_t ins[3] = {qh[h], i1, nq_c}; mb_op(b, ANEURALNETWORKS_SPLIT, 3, ins, (uint32_t)n_qchunks, qp); }
+            for (int c = 0; c < n_qchunks; c++) {
+                uint32_t sc = op_bmm3(b, qp[c], kh[h], 1, qc_len, TK, f0, t1);
+                if (mask_id != 0xFFFFFFFFu) sc = op_bin3(b, ANEURALNETWORKS_ADD, sc, mask_id, 1, qc_len, TK, act_none);
+                uint32_t pr = mb_f16_3d(b, 1, qc_len, TK);
+                { uint32_t ins[3] = {sc, beta1, ax_neg1}, outs[1] = {pr}; mb_op(b, ANEURALNETWORKS_SOFTMAX, 3, ins, 1, outs); }
+                op[c] = op_bmm3(b, pr, vh[h], 1, qc_len, DH, f0, f0);
+            }
+            op[n_qchunks] = i1;
+            oh[h] = mb_f16_3d(b, 1, TQ, DH);
+            { uint32_t outs[1] = {oh[h]}; mb_op(b, ANEURALNETWORKS_CONCATENATION, (uint32_t)n_qchunks + 1, op, 1, outs); }
+        }
+    }
+    oh[H] = i0;
+    uint32_t attn_h = mb_f16_3d(b, H, TQ, DH);
+    { uint32_t outs[1] = {attn_h}; mb_op(b, ANEURALNETWORKS_CONCATENATION, H + 1, oh, 1, outs); }
+    uint32_t attn_t = mb_f16_3d(b, TQ, H, DH);
+    { uint32_t ins[2] = {attn_h, perm_102}, outs[1] = {attn_t}; mb_op(b, ANEURALNETWORKS_TRANSPOSE, 2, ins, 1, outs); }
+    uint32_t attn_2d = mb_f16_2d(b, TQ, H * DH);
+    { uint32_t ins[2] = {attn_t, sh_2d}, outs[1] = {attn_2d}; mb_op(b, ANEURALNETWORKS_RESHAPE, 2, ins, 1, outs); }
+    return attn_2d;
+}
+
+/* Build dynamic-weight L1-tiled 1-block Anima graph (FP16: 33/34 inputs; W8A16: +13 row-scale inputs -> 46/47 inputs) */
+static int build_anima_block_model(NeuronAPI *api, uint32_t T, uint32_t C, int use_mask, uint32_t l1_kb, int w8a16, NeuronModel **out_mdl) {
+    const uint32_t D = 2048, CD = 1024, FC = 2048, H = 16, DH = 128;
+    const int sa_qchunks = kd_anima_pick_nq(T, l1_kb);
+
+    MBuilder b; mb_init(&b, api);
+    uint32_t in_ids[64]; int n_in = 0;
+    uint32_t t_x    = mb_f16_2d(&b, T, D);      in_ids[n_in++] = t_x;      /* 0 */
+    uint32_t t_ctx  = mb_f16_2d(&b, C, CD);     in_ids[n_in++] = t_ctx;    /* 1 */
+    uint32_t t_cos  = mb_f16_3d(&b, 1, T, 64);  in_ids[n_in++] = t_cos;    /* 2 */
+    uint32_t t_sin  = mb_f16_3d(&b, 1, T, 64);  in_ids[n_in++] = t_sin;    /* 3 */
+    uint32_t t_mask = 0xFFFFFFFFu;
+    if (use_mask) { t_mask = mb_f16_3d(&b, 1, 1, T); in_ids[n_in++] = t_mask; }
+    uint32_t t_sh[3], t_sc[3], t_gt[3];
+    for (int m = 0; m < 3; m++) {
+        t_sh[m] = mb_f16_2d(&b, 1, D); in_ids[n_in++] = t_sh[m];
+        t_sc[m] = mb_f16_2d(&b, 1, D); in_ids[n_in++] = t_sc[m];
+        t_gt[m] = mb_f16_2d(&b, 1, D); in_ids[n_in++] = t_gt[m];
+    }
+    uint32_t t_nrm[4];
+    for (int m = 0; m < 4; m++) { t_nrm[m] = mb_f16_3d(&b, 1, 1, DH); in_ids[n_in++] = t_nrm[m]; }
+    const uint32_t wn[13] = { 3 * D, D, D, 2 * D, D, FC, FC, FC, FC, D, D, D, D };
+    const uint32_t wk[13] = { D, D, D, CD, D, D, D, D, D, FC, FC, FC, FC };
+    uint32_t t_w[13], t_ws[13] = {0};
+    for (int i = 0; i < 13; i++) {
+        t_w[i] = w8a16 ? mb_q8_2d(&b, wn[i], wk[i], 1.0f / 127.0f) : mb_f16_2d(&b, wn[i], wk[i]);
+        in_ids[n_in++] = t_w[i];
+    }
+    if (w8a16) {
+        for (int i = 0; i < 13; i++) {
+            t_ws[i] = mb_f16_2d(&b, 1, wn[i]);
+            in_ids[n_in++] = t_ws[i];
+        }
+    }
+    uint32_t t_lns[3];
+    for (int m = 0; m < 3; m++) { t_lns[m] = mb_f16_2d(&b, 1, 1); in_ids[n_in++] = t_lns[m]; }
+
+    uint32_t act_none = mb_i32(&b, ANEURALNETWORKS_FUSED_NONE);
+    uint32_t f0 = mb_bool(&b, 0), t1 = mb_bool(&b, 1);
+    uint32_t beta1 = mb_f16_scalar(&b, 1.0f), ax_neg1 = mb_i32(&b, -1);
+    uint32_t i0 = mb_i32(&b, 0), i1 = mb_i32(&b, 1), i2 = mb_i32(&b, 2), i3 = mb_i32(&b, 3);
+    int32_t ax1_v[1] = {1}, p102_v[3] = {1, 0, 2};
+    int32_t sh_t_h_d[3] = {(int32_t)T, (int32_t)H, (int32_t)DH};
+    int32_t sh_c_h_d[3] = {(int32_t)C, (int32_t)H, (int32_t)DH};
+    int32_t sh_t_d[2]   = {(int32_t)T, (int32_t)D};
+    uint32_t ax1 = mb_i32_1d(&b, ax1_v, 1);
+    uint32_t perm_102 = mb_i32_1d(&b, p102_v, 3);
+    uint32_t sh_thd = mb_i32_1d(&b, sh_t_h_d, 3), sh_chd = mb_i32_1d(&b, sh_c_h_d, 3), sh_td = mb_i32_1d(&b, sh_t_d, 2);
+    uint32_t c_sqrtd = mb_const_f16_s(&b, sqrtf((float)D), 2);
+    uint32_t c_rmss  = mb_const_f16_s(&b, 0.0625f, 3);
+    uint32_t cg_a = mb_const_f16_s(&b, 0.188885f, 2);
+    uint32_t cg_b = mb_const_f16_s(&b, 0.7978846f, 2);
+    uint32_t cg_1 = mb_const_f16_s(&b, 1.0f, 2);
+    uint32_t cg_h = mb_const_f16_s(&b, 0.5f, 2);
+
+    /* 1. Self-Attention */
+    uint32_t h0 = build_ln_mod(&b, t_x, t_sh[0], t_sc[0], t_lns[0], T, D, act_none, ax1, i1, ax_neg1, c_sqrtd);
+    uint32_t qkv = w8a16 ? op_bmm2_w8a16(&b, op_quant16(&b, h0, T, D), t_w[0], t_ws[0], T, 3 * D, act_none, f0, t1)
+                         : op_bmm2(&b, h0, t_w[0], T, 3 * D, f0, t1);
+    uint32_t q_2d = mb_f16_2d(&b, T, D), k_2d = mb_f16_2d(&b, T, D), v_2d = mb_f16_2d(&b, T, D);
+    { uint32_t ins[3] = {qkv, i1, i3}, outs[3] = {q_2d, k_2d, v_2d}; mb_op(&b, ANEURALNETWORKS_SPLIT, 3, ins, 3, outs); }
+    uint32_t q_r = mb_f16_3d(&b, T, H, DH), k_r = mb_f16_3d(&b, T, H, DH), v_r = mb_f16_3d(&b, T, H, DH);
+    { uint32_t i_[2] = {q_2d, sh_thd}, o_[1] = {q_r}; mb_op(&b, ANEURALNETWORKS_RESHAPE, 2, i_, 1, o_); }
+    { uint32_t i_[2] = {k_2d, sh_thd}, o_[1] = {k_r}; mb_op(&b, ANEURALNETWORKS_RESHAPE, 2, i_, 1, o_); }
+    { uint32_t i_[2] = {v_2d, sh_thd}, o_[1] = {v_r}; mb_op(&b, ANEURALNETWORKS_RESHAPE, 2, i_, 1, o_); }
+    uint32_t q_h = mb_f16_3d(&b, H, T, DH), k_h = mb_f16_3d(&b, H, T, DH), v_h = mb_f16_3d(&b, H, T, DH);
+    { uint32_t i_[2] = {q_r, perm_102}, o_[1] = {q_h}; mb_op(&b, ANEURALNETWORKS_TRANSPOSE, 2, i_, 1, o_); }
+    { uint32_t i_[2] = {k_r, perm_102}, o_[1] = {k_h}; mb_op(&b, ANEURALNETWORKS_TRANSPOSE, 2, i_, 1, o_); }
+    { uint32_t i_[2] = {v_r, perm_102}, o_[1] = {v_h}; mb_op(&b, ANEURALNETWORKS_TRANSPOSE, 2, i_, 1, o_); }
+    q_h = build_rope3(&b, build_rms3(&b, q_h, t_nrm[0], H, T, DH, act_none, ax_neg1, c_rmss), t_cos, t_sin, H, T, act_none, i2);
+    k_h = build_rope3(&b, build_rms3(&b, k_h, t_nrm[1], H, T, DH, act_none, ax_neg1, c_rmss), t_cos, t_sin, H, T, act_none, i2);
+    uint32_t sa_o = build_attn(&b, q_h, k_h, v_h, t_mask, H, T, T, DH, sa_qchunks, act_none, f0, t1, beta1, ax_neg1, perm_102, sh_td, i0, i1);
+    uint32_t sa_p = w8a16 ? op_bmm2_w8a16(&b, op_quant16(&b, sa_o, T, D), t_w[1], t_ws[1], T, D, act_none, f0, t1)
+                          : op_bmm2(&b, sa_o, t_w[1], T, D, f0, t1);
+    uint32_t x1 = op_bin2(&b, ANEURALNETWORKS_ADD, t_x, op_bin2(&b, ANEURALNETWORKS_MUL, sa_p, t_gt[0], T, D, act_none), T, D, act_none);
+
+    /* 2. Cross-Attention */
+    uint32_t h1 = build_ln_mod(&b, x1, t_sh[1], t_sc[1], t_lns[1], T, D, act_none, ax1, i1, ax_neg1, c_sqrtd);
+    uint32_t cq_2d = w8a16 ? op_bmm2_w8a16(&b, op_quant16(&b, h1, T, D), t_w[2], t_ws[2], T, D, act_none, f0, t1)
+                           : op_bmm2(&b, h1, t_w[2], T, D, f0, t1);
+    uint32_t ckv = w8a16 ? op_bmm2_w8a16(&b, op_quant16(&b, t_ctx, C, CD), t_w[3], t_ws[3], C, 2 * D, act_none, f0, t1)
+                         : op_bmm2(&b, t_ctx, t_w[3], C, 2 * D, f0, t1);
+    uint32_t ck_2d = mb_f16_2d(&b, C, D), cv_2d = mb_f16_2d(&b, C, D);
+    { uint32_t ins[3] = {ckv, i1, i2}, outs[2] = {ck_2d, cv_2d}; mb_op(&b, ANEURALNETWORKS_SPLIT, 3, ins, 2, outs); }
+    uint32_t cq_r = mb_f16_3d(&b, T, H, DH), ck_r = mb_f16_3d(&b, C, H, DH), cv_r = mb_f16_3d(&b, C, H, DH);
+    { uint32_t i_[2] = {cq_2d, sh_thd}, o_[1] = {cq_r}; mb_op(&b, ANEURALNETWORKS_RESHAPE, 2, i_, 1, o_); }
+    { uint32_t i_[2] = {ck_2d, sh_chd}, o_[1] = {ck_r}; mb_op(&b, ANEURALNETWORKS_RESHAPE, 2, i_, 1, o_); }
+    { uint32_t i_[2] = {cv_2d, sh_chd}, o_[1] = {cv_r}; mb_op(&b, ANEURALNETWORKS_RESHAPE, 2, i_, 1, o_); }
+    uint32_t cq_h = mb_f16_3d(&b, H, T, DH), ck_h = mb_f16_3d(&b, H, C, DH), cv_h = mb_f16_3d(&b, H, C, DH);
+    { uint32_t i_[2] = {cq_r, perm_102}, o_[1] = {cq_h}; mb_op(&b, ANEURALNETWORKS_TRANSPOSE, 2, i_, 1, o_); }
+    { uint32_t i_[2] = {ck_r, perm_102}, o_[1] = {ck_h}; mb_op(&b, ANEURALNETWORKS_TRANSPOSE, 2, i_, 1, o_); }
+    { uint32_t i_[2] = {cv_r, perm_102}, o_[1] = {cv_h}; mb_op(&b, ANEURALNETWORKS_TRANSPOSE, 2, i_, 1, o_); }
+    cq_h = build_rms3(&b, cq_h, t_nrm[2], H, T, DH, act_none, ax_neg1, c_rmss);
+    ck_h = build_rms3(&b, ck_h, t_nrm[3], H, C, DH, act_none, ax_neg1, c_rmss);
+    uint32_t ca_o = build_attn(&b, cq_h, ck_h, cv_h, 0xFFFFFFFFu, H, T, C, DH, 1, act_none, f0, t1, beta1, ax_neg1, perm_102, sh_td, i0, i1);
+    uint32_t ca_p = w8a16 ? op_bmm2_w8a16(&b, op_quant16(&b, ca_o, T, D), t_w[4], t_ws[4], T, D, act_none, f0, t1)
+                          : op_bmm2(&b, ca_o, t_w[4], T, D, f0, t1);
+    uint32_t x2 = op_bin2(&b, ANEURALNETWORKS_ADD, x1, op_bin2(&b, ANEURALNETWORKS_MUL, ca_p, t_gt[1], T, D, act_none), T, D, act_none);
+
+    /* 3. MLP (GELU tanh, F-chunked x4 into 2048-wide L1-resident tiles: 572 ms -> 163 ms!) */
+    uint32_t h2 = build_ln_mod(&b, x2, t_sh[2], t_sc[2], t_lns[2], T, D, act_none, ax1, i1, ax_neg1, c_sqrtd);
+    uint32_t h2_q = w8a16 ? op_quant16(&b, h2, T, D) : 0;
+    uint32_t m2_acc = 0;
+    for (int c = 0; c < 4; c++) {
+        uint32_t u  = w8a16 ? op_bmm2_w8a16(&b, h2_q, t_w[5 + c], t_ws[5 + c], T, FC, act_none, f0, t1)
+                            : op_bmm2(&b, h2, t_w[5 + c], T, FC, f0, t1);
+        uint32_t au = op_bin2(&b, ANEURALNETWORKS_MUL, u, cg_a, T, FC, act_none);
+        uint32_t z  = op_bin2(&b, ANEURALNETWORKS_MUL, u, op_bin2(&b, ANEURALNETWORKS_ADD, cg_b, op_bin2(&b, ANEURALNETWORKS_MUL, au, au, T, FC, act_none), T, FC, act_none), T, FC, act_none);
+        uint32_t tz = mb_f16_2d(&b, T, FC);
+        { uint32_t i_[1] = {z}, o_[1] = {tz}; mb_op(&b, ANEURALNETWORKS_TANH, 1, i_, 1, o_); }
+        uint32_t g1 = op_bin2(&b, ANEURALNETWORKS_ADD, tz, cg_1, T, FC, act_none);
+        uint32_t gu = op_bin2(&b, ANEURALNETWORKS_MUL, op_bin2(&b, ANEURALNETWORKS_MUL, u, cg_h, T, FC, act_none), g1, T, FC, act_none);
+        uint32_t oc = w8a16 ? op_bmm2_w8a16(&b, op_quant16(&b, gu, T, FC), t_w[9 + c], t_ws[9 + c], T, D, act_none, f0, t1)
+                            : op_bmm2(&b, gu, t_w[9 + c], T, D, f0, t1);
+        m2_acc = (c == 0) ? oc : op_bin2(&b, ANEURALNETWORKS_ADD, m2_acc, oc, T, D, act_none);
+    }
+    uint32_t x_out = op_bin2(&b, ANEURALNETWORKS_ADD, x2, op_bin2(&b, ANEURALNETWORKS_MUL, m2_acc, t_gt[2], T, D, act_none), T, D, act_none);
+
+    uint32_t mo[1] = {x_out};
+    api->Model_identifyInputsAndOutputs(b.mdl, (uint32_t)n_in, in_ids, 1, mo);
+    int r = b.err ? b.err : api->Model_finish(b.mdl);
+    if (r) { api->Model_free(b.mdl); return r; }
+    *out_mdl = b.mdl;
+    return 0;
+}
+
+/* ---------------- Engine Instance ---------------- */
+static _Atomic int g_abort = 0;
+
+typedef struct {
+    NeuronAPI api;
+    CreateFromAHWB_t createAHWB;
+    NeuronModel *mdl;
+    NeuronCompilation *cmp;
+
+    char dir[512];
+    char wdir[512];
+    int nb, T, C, fmt, use_w8a16;
+    int cur_T, cur_mask;
+    uint32_t l1_kb;
+    _Atomic int done;
+
+    /* Unpacked embed [2048, 68] & final [64, 2048] in fp32 (tiny: 557 KB + 524 KB) */
+    float *wemb;
+    float *wfin;
+    /* Pre-scaled norms [nb][4][128] in fp16 (Q=w_q, K=w_k*sqrt(128) for L2_NORMALIZATION RMSNorm) */
+    uint16_t *norms_h;
+
+    /* Double-buffered AHWB weights (2 slots x 13 matrices; 240 MB fp16 or 120 MB w8a16) */
+    AhwbMem wmem[2][13];
+    uint16_t *wsc[2][13]; /* per-row fp16 absmax scales when use_w8a16 == 1 */
+    uint8_t *raw_wbuf;    /* scratch for file read (fp16/q8/q4/i8) */
+    uint16_t *mlp_tmp;    /* 32 MB CPU scratch for unpacking before split/quant */
+    size_t raw_wbytes;
+    int loaded_blk[2];  /* which block index is currently resident in slot 0 / 1 (-1 = none) */
+
+    /* Ping-pong AHWB activation buffers [2] (16 MB each) */
+    AhwbMem xmem[2];
+    /* Cached AHWB inputs for ctx, cos, sin, sa_mask */
+    AhwbMem ctx_mem, cos_mem, sin_mem, mask_mem;
+    uint64_t ctx_hash, rope_hash;
+    int last_kvalid;
+
+    double last_compile_ms;
+    size_t cache_bytes;
+    int cache_hit;
+} DEng;
+
+static int read_exact(const char *path, void *buf, size_t bytes) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return -1;
+    size_t got = fread(buf, 1, bytes, f);
+    fclose(f);
+    return got == bytes ? 0 : -2;
+}
+
+/* Read weights_b<blk>.f16 (fp16/q8/q4/i8) and unpack directly into locked AHWB buffers of slot */
+static int load_block_into_slot(DEng *e, int blk, int slot) {
+    if (e->loaded_blk[slot] == blk) return 0;
+    const int D = 2048, CD = 1024, F = 8192, fmt = e->fmt;
+    char path[640];
+    snprintf(path, sizeof(path), "%s/weights_b%d.f16", e->wdir[0] ? e->wdir : e->dir, blk);
+    if (read_exact(path, e->raw_wbuf, e->raw_wbytes) != 0) {
+        LOGE("read failed: %s (expected %zu bytes, fmt=%d)", path, e->raw_wbytes, fmt);
+        return -1;
+    }
+
+    void *dst[13] = {0};
+    for (int i = 0; i < 13; i++) {
+        if (AHardwareBuffer_lock(e->wmem[slot][i].buf, AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN, -1, NULL, &dst[i]) != 0 || !dst[i]) {
+            for (int j = 0; j < i; j++) AHardwareBuffer_unlock(e->wmem[slot][j].buf, NULL);
+            return -2;
+        }
+    }
+    const uint8_t *p = e->raw_wbuf;
+    if (e->use_w8a16) {
+        int8_t *wqkv = (int8_t *)dst[0];
+        int8_t *wckv = (int8_t *)dst[3];
+        for (int q = 0; q < 3; q++) {
+            kd_unpack_mat_f16_mt(p, e->mlp_tmp, D, D, fmt); p += kd_wbytes((size_t)D * D, fmt);
+            kd_quant_mat_f16_to_q8(e->mlp_tmp, wqkv + (size_t)q * D * D, e->wsc[slot][0] + q * D, D, D);
+        }
+        kd_unpack_mat_f16_mt(p, e->mlp_tmp, D, D, fmt); p += kd_wbytes((size_t)D * D, fmt);
+        kd_quant_mat_f16_to_q8(e->mlp_tmp, (int8_t *)dst[1], e->wsc[slot][1], D, D);
+        kd_unpack_mat_f16_mt(p, e->mlp_tmp, D, D, fmt); p += kd_wbytes((size_t)D * D, fmt);
+        kd_quant_mat_f16_to_q8(e->mlp_tmp, (int8_t *)dst[2], e->wsc[slot][2], D, D);
+        for (int q = 0; q < 2; q++) {
+            kd_unpack_mat_f16_mt(p, e->mlp_tmp, D, CD, fmt); p += kd_wbytes((size_t)D * CD, fmt);
+            kd_quant_mat_f16_to_q8(e->mlp_tmp, wckv + (size_t)q * D * CD, e->wsc[slot][3] + q * D, D, CD);
+        }
+        kd_unpack_mat_f16_mt(p, e->mlp_tmp, D, D, fmt); p += kd_wbytes((size_t)D * D, fmt);
+        kd_quant_mat_f16_to_q8(e->mlp_tmp, (int8_t *)dst[4], e->wsc[slot][4], D, D);
+        kd_unpack_mat_f16_mt(p, e->mlp_tmp, F, D, fmt); p += kd_wbytes((size_t)F * D, fmt);
+        for (int c = 0; c < 4; c++)
+            kd_quant_mat_f16_to_q8(e->mlp_tmp + (size_t)c * D * D, (int8_t *)dst[5 + c], e->wsc[slot][5 + c], D, D);
+        kd_unpack_mat_f16_mt(p, e->mlp_tmp, D, F, fmt); p += kd_wbytes((size_t)D * F, fmt);
+        for (int c = 0; c < 4; c++) {
+            int8_t *dc = (int8_t *)dst[9 + c];
+            uint16_t *sc = e->wsc[slot][9 + c];
+            for (int r2 = 0; r2 < D; r2++) {
+                const uint16_t *sr = e->mlp_tmp + (size_t)r2 * F + (size_t)c * D;
+                int8_t *qr = dc + (size_t)r2 * D;
+                float mx = 0.0f;
+                for (int k = 0; k < D; k++) { float a = fabsf(h2f(sr[k])); if (a > mx) mx = a; }
+                if (mx < 1e-8f) mx = 1e-8f;
+                sc[r2] = f2h(mx);
+                const float inv = 127.0f / mx;
+                for (int k = 0; k < D; k++) {
+                    int iv = (int)lrintf(h2f(sr[k]) * inv);
+                    if (iv < -127) iv = -127; else if (iv > 127) iv = 127;
+                    qr[k] = (int8_t)iv;
+                }
+            }
+        }
+    } else {
+        uint16_t *wqkv = (uint16_t *)dst[0];
+        uint16_t *wckv = (uint16_t *)dst[3];
+        kd_unpack_mat_f16_mt(p, wqkv + 0 * (size_t)D * D, D, D, fmt);  p += kd_wbytes((size_t)D * D, fmt);
+        kd_unpack_mat_f16_mt(p, wqkv + 1 * (size_t)D * D, D, D, fmt);  p += kd_wbytes((size_t)D * D, fmt);
+        kd_unpack_mat_f16_mt(p, wqkv + 2 * (size_t)D * D, D, D, fmt);  p += kd_wbytes((size_t)D * D, fmt);
+        kd_unpack_mat_f16_mt(p, (uint16_t *)dst[1], D, D, fmt);        p += kd_wbytes((size_t)D * D, fmt);
+        kd_unpack_mat_f16_mt(p, (uint16_t *)dst[2], D, D, fmt);        p += kd_wbytes((size_t)D * D, fmt);
+        kd_unpack_mat_f16_mt(p, wckv + 0 * (size_t)D * CD, D, CD, fmt); p += kd_wbytes((size_t)D * CD, fmt);
+        kd_unpack_mat_f16_mt(p, wckv + 1 * (size_t)D * CD, D, CD, fmt); p += kd_wbytes((size_t)D * CD, fmt);
+        kd_unpack_mat_f16_mt(p, (uint16_t *)dst[4], D, D, fmt);        p += kd_wbytes((size_t)D * D, fmt);
+        /* MLP1 [8192, 2048] -> 4 contiguous [2048, 2048] row chunks (works for fp16/q8/q4/i8) */
+        kd_unpack_mat_f16_mt(p, e->mlp_tmp, F, D, fmt);                p += kd_wbytes((size_t)F * D, fmt);
+        for (int c = 0; c < 4; c++) memcpy(dst[5 + c], e->mlp_tmp + (size_t)c * D * D, (size_t)D * D * 2);
+        /* MLP2 [2048, 8192] -> 4 [2048, 2048] column slices */
+        kd_unpack_mat_f16_mt(p, e->mlp_tmp, D, F, fmt);                p += kd_wbytes((size_t)D * F, fmt);
+        for (int c = 0; c < 4; c++) {
+            uint16_t *dc = (uint16_t *)dst[9 + c];
+            for (int r2 = 0; r2 < D; r2++) memcpy(dc + (size_t)r2 * D, e->mlp_tmp + (size_t)r2 * F + (size_t)c * D, (size_t)D * 2);
+        }
+    }
+    for (int i = 0; i < 13; i++) AHardwareBuffer_unlock(e->wmem[slot][i].buf, NULL);
+    e->loaded_blk[slot] = blk;
+    return 0;
+}
+
+typedef struct { DEng *e; int blk, slot, err; } PrefetchArg;
+static void *prefetch_fn(void *a_) {
+    PrefetchArg *a = (PrefetchArg *)a_;
+    a->err = load_block_into_slot(a->e, a->blk, a->slot);
+    return NULL;
+}
+
+/* 4-thread CPU embed: x[t, d] = sum_{k=0..67} pat[t, k] * wemb[d, k] -> fp16 */
+typedef struct { const float *pat, *w; uint16_t *out; int t0, t1, D; } EmbedJob;
+static void *embed_worker(void *a_) {
+    EmbedJob *j = (EmbedJob *)a_;
+    for (int t = j->t0; t < j->t1; t++) {
+        const float *pt = j->pat + (size_t)t * 68;
+        uint16_t *ot = j->out + (size_t)t * j->D;
+        for (int d = 0; d < j->D; d++) {
+            const float *wd = j->w + (size_t)d * 68;
+            float s = 0.f;
+            for (int k = 0; k < 68; k++) s += pt[k] * wd[k];
+            ot[d] = f2h(s);
+        }
+    }
+    return NULL;
+}
+
+/* 4-thread CPU final: res[t, n] = (LN(x[t]) * (1 + scale) + shift) @ wfin[n]^T */
+typedef struct { const uint16_t *x; const float *fmod, *w; float *res; int t0, t1, D; } FinalJob;
+static void *final_worker(void *a_) {
+    FinalJob *j = (FinalJob *)a_;
+    const float *shf = j->fmod, *scl = j->fmod + j->D;
+    const float eps = 1e-6f / 256.f;
+    float tmp[2048];
+    for (int t = j->t0; t < j->t1; t++) {
+        const uint16_t *xt = j->x + (size_t)t * j->D;
+        double sum = 0.0;
+        for (int d = 0; d < j->D; d++) { float v = h2f(xt[d]); tmp[d] = v; sum += v; }
+        float mean = (float)(sum / j->D);
+        double vsq = 0.0;
+        for (int d = 0; d < j->D; d++) { float c = tmp[d] - mean; tmp[d] = c; vsq += (double)c * c; }
+        float rstd = 1.0f / sqrtf((float)(vsq / j->D) + eps);
+        for (int d = 0; d < j->D; d++) tmp[d] = tmp[d] * rstd * (1.0f + scl[d]) + shf[d];
+        float *rt = j->res + (size_t)t * 64;
+        for (int n = 0; n < 64; n++) {
+            const float *wn = j->w + (size_t)n * j->D;
+            float s = 0.f;
+            for (int d = 0; d < j->D; d++) s += tmp[d] * wn[d];
+            rt[n] = s;
+        }
+    }
+    return NULL;
+}
+
+static void deng_free(DEng *e) {
+    if (!e) return;
+    for (int s = 0; s < 2; s++) {
+        for (int i = 0; i < 13; i++) { ahwb_free(&e->api, &e->wmem[s][i]); free(e->wsc[s][i]); }
+        ahwb_free(&e->api, &e->xmem[s]);
+    }
+    ahwb_free(&e->api, &e->ctx_mem);
+    ahwb_free(&e->api, &e->cos_mem);
+    ahwb_free(&e->api, &e->sin_mem);
+    ahwb_free(&e->api, &e->mask_mem);
+    if (e->cmp) e->api.Compilation_free(e->cmp);
+    if (e->mdl) e->api.Model_free(e->mdl);
+    free(e->wemb); free(e->wfin); free(e->norms_h); free(e->raw_wbuf); free(e->mlp_tmp);
+    free(e);
+}
+
+/* Restore compiled MDLA block graph for (want_T, want_mask) from disk cache OR compile once and save */
+static int deng_ensure_graph(DEng *e, int want_T, int want_mask) {
+    if (e->cmp && e->cur_T == want_T && e->cur_mask == want_mask) return 0;
+    if (e->cmp) { e->api.Compilation_free(e->cmp); e->cmp = NULL; }
+    if (e->mdl) { e->api.Model_free(e->mdl); e->mdl = NULL; }
+    e->cur_T = 0; e->cur_mask = 0; e->cache_hit = 0; e->cache_bytes = 0;
+
+    char cpath[640];
+    snprintf(cpath, sizeof(cpath), "%s/kd_anima_%s_l1%u_%s_t%d_c%d%s_v5.bin",
+             e->dir, e->api.mdla_tag, e->l1_kb, e->use_w8a16 ? "w8a16" : "fp16",
+             want_T, e->C, want_mask ? "_m" : "");
+    double t0 = now_ms();
+    int restored = 0;
+    struct stat st;
+    if (e->api.Model_restoreFromCompiledNetwork && stat(cpath, &st) == 0 && st.st_size > 1024) {
+        void *cbuf = malloc((size_t)st.st_size);
+        if (cbuf && read_exact(cpath, cbuf, (size_t)st.st_size) == 0) {
+            int rr = e->api.Model_restoreFromCompiledNetwork(&e->mdl, &e->cmp, cbuf, (size_t)st.st_size);
+            if (rr == 0 && e->mdl && e->cmp) {
+                restored = 1;
+                e->cache_hit = 1;
+                e->cache_bytes = (size_t)st.st_size;
+                e->last_compile_ms = now_ms() - t0;
+            }
+        }
+        free(cbuf);
+    }
+    if (!restored) {
+        t0 = now_ms();
+        int r = build_anima_block_model(&e->api, (uint32_t)want_T, (uint32_t)e->C, want_mask, e->l1_kb, e->use_w8a16, &e->mdl);
+        const NeuronDevice *d = e->api.mdla;
+        if (!r) r = e->api.Compilation_createForDevices(e->mdl, &d, 1, &e->cmp);
+        if (!r) e->api.Compilation_setPreference(e->cmp, ANEURALNETWORKS_PREFER_SUSTAINED_SPEED);
+        if (!r && e->api.Compilation_setPriority) e->api.Compilation_setPriority(e->cmp, ANEURALNETWORKS_PRIORITY_HIGH);
+        if (!r && e->api.Compilation_setL1MemorySizeKb) e->api.Compilation_setL1MemorySizeKb(e->cmp, e->l1_kb);
+        if (!r && e->api.Compilation_setOptimizationString) e->api.Compilation_setOptimizationString(e->cmp, "--opt 3");
+        if (!r) r = e->api.Compilation_finish(e->cmp);
+        e->last_compile_ms = now_ms() - t0;
+        if (r) {
+            LOGE("MDLA compile failed T=%d mask=%d rc=%d (%.0f ms)", want_T, want_mask, r, e->last_compile_ms);
+            if (e->cmp) { e->api.Compilation_free(e->cmp); e->cmp = NULL; }
+            if (e->mdl) { e->api.Model_free(e->mdl); e->mdl = NULL; }
+            return r;
+        }
+        if (e->api.Compilation_getCompiledNetworkSize && e->api.Compilation_storeCompiledNetwork) {
+            size_t csz = 0;
+            if (e->api.Compilation_getCompiledNetworkSize(e->cmp, &csz) == 0 && csz > 0) {
+                void *cbuf = malloc(csz);
+                if (cbuf && e->api.Compilation_storeCompiledNetwork(e->cmp, cbuf, csz) == 0) {
+                    char ptmp[660]; snprintf(ptmp, sizeof(ptmp), "%s.part", cpath);
+                    FILE *cf = fopen(ptmp, "wb");
+                    if (cf) {
+                        if (fwrite(cbuf, 1, csz, cf) == csz) { fclose(cf); rename(ptmp, cpath); }
+                        else { fclose(cf); unlink(ptmp); }
+                    }
+                    e->cache_bytes = csz;
+                }
+                free(cbuf);
+            }
+        }
+    }
+    e->cur_T = want_T;
+    e->cur_mask = want_mask;
+    LOGI("graph T=%d mask=%d | %s %.1f ms (cache %.1f KB)",
+         want_T, want_mask, e->cache_hit ? "cache-restore" : "compile", e->last_compile_ms, e->cache_bytes / 1024.0);
+    return 0;
+}
+
+static DEng *deng_open_impl(const char *dir, const char *wdir, int nb, int T, int C) {
+    const int D = 2048, CD = 1024, F = 8192, DH = 128;
+    DEng *e = calloc(1, sizeof(*e));
+    if (!e) return NULL;
+    e->nb = nb; e->T = T; e->C = C;
+    e->loaded_blk[0] = -1; e->loaded_blk[1] = -1; e->last_kvalid = -1;
+    snprintf(e->dir, sizeof(e->dir), "%s", dir);
+    snprintf(e->wdir, sizeof(e->wdir), "%s", wdir ? wdir : "");
+
+    if (neuron_api_load(&e->api) != 0 || !e->api.mdla) {
+        LOGE("neuron_api_load failed or no mtk-mdla");
+        free(e); return NULL;
+    }
+    e->createAHWB = (CreateFromAHWB_t)dlsym(e->api.lib, "NeuronMemory_createFromAHardwareBuffer");
+    if (!e->createAHWB) { LOGE("missing NeuronMemory_createFromAHardwareBuffer"); free(e); return NULL; }
+
+    /* Load embed.f16 ([2048, 512] HMX -> keep [2048, 68] fp32) & final.f16 ([64, 2048] HMX -> fp32) */
+    {
+        char p[640];
+        uint16_t *hmx_emb = malloc((size_t)D * 512 * 2);
+        uint16_t *row_emb = malloc((size_t)D * 512 * 2);
+        snprintf(p, sizeof(p), "%s/embed.f16", e->dir);
+        if (!hmx_emb || !row_emb || read_exact(p, hmx_emb, (size_t)D * 512 * 2) != 0) {
+            LOGE("failed to read %s", p); free(hmx_emb); free(row_emb); deng_free(e); return NULL;
+        }
+        unpack_hmx_fp16(hmx_emb, row_emb, D, 512);
+        e->wemb = malloc((size_t)D * 68 * 4);
+        for (int d = 0; d < D; d++)
+            for (int k = 0; k < 68; k++) e->wemb[(size_t)d * 68 + k] = h2f(row_emb[(size_t)d * 512 + k]);
+        free(hmx_emb); free(row_emb);
+
+        uint16_t *hmx_fin = malloc((size_t)64 * D * 2);
+        uint16_t *row_fin = malloc((size_t)64 * D * 2);
+        snprintf(p, sizeof(p), "%s/final.f16", e->wdir[0] ? e->wdir : e->dir);
+        if (access(p, R_OK) != 0) snprintf(p, sizeof(p), "%s/final.f16", e->dir);
+        if (!hmx_fin || !row_fin || read_exact(p, hmx_fin, (size_t)64 * D * 2) != 0) {
+            LOGE("failed to read %s", p); free(hmx_fin); free(row_fin); deng_free(e); return NULL;
+        }
+        unpack_hmx_fp16(hmx_fin, row_fin, 64, D);
+        e->wfin = malloc((size_t)64 * D * 4);
+        for (size_t i = 0; i < (size_t)64 * D; i++) e->wfin[i] = h2f(row_fin[i]);
+        free(hmx_fin); free(row_fin);
+    }
+
+    /* Load norms_b<i>.f32 for L2_NORMALIZATION RMSNorm:
+     * RMSNorm(x)*w = L2_NORM(x)*sqrt(DH)*w. For Q, (1/sqrt(DH))*sqrt(DH) cancels -> w_q; for K -> w_k*sqrt(DH). */
+    e->norms_h = malloc((size_t)nb * 4 * DH * 2);
+    float ntmp[4 * 128];
+    const float kscale = sqrtf((float)DH);
+    for (int i = 0; i < nb; i++) {
+        char p[640]; snprintf(p, sizeof(p), "%s/norms_b%d.f32", e->dir, i);
+        if (read_exact(p, ntmp, sizeof(ntmp)) != 0) { LOGE("failed to read %s", p); deng_free(e); return NULL; }
+        uint16_t *dst = e->norms_h + (size_t)i * 4 * DH;
+        for (int k = 0; k < DH; k++) {
+            dst[0 * DH + k] = f2h(ntmp[0 * DH + k]);
+            dst[1 * DH + k] = f2h(ntmp[1 * DH + k] * kscale);
+            dst[2 * DH + k] = f2h(ntmp[2 * DH + k]);
+            dst[3 * DH + k] = f2h(ntmp[3 * DH + k] * kscale);
+        }
+    }
+
+    e->l1_kb = 0;
+    if (e->api.getL1MemorySizeKb) e->api.getL1MemorySizeKb(&e->l1_kb);
+    if (e->l1_kb == 0) e->l1_kb = 7168;
+
+    /* Determine weight format & optional W8A16 path (OFF by default; opt-in via KD_W8A16=1) */
+    e->fmt = kd_fmt_of(e->wdir[0] ? e->wdir : e->dir);
+    e->use_w8a16 = 0;
+    if (e->fmt == 3 && kd_read_knob(e->dir, "KD_W8A16", 0) != 0) {
+        e->use_w8a16 = kd_probe_w8a16_bmm(&e->api, e->l1_kb);
+    }
+
+    if (deng_ensure_graph(e, T, 0) != 0) {
+        if (e->use_w8a16) {
+            LOGE("W8A16 graph compile failed -> falling back to FP16");
+            e->use_w8a16 = 0;
+            if (deng_ensure_graph(e, T, 0) != 0) { deng_free(e); return NULL; }
+        } else {
+            deng_free(e); return NULL;
+        }
+    }
+
+    /* Allocate double-buffered AHWB weights (13 buffers: 240 MB fp16 or 120 MB w8a16) + ping-pong x + cached inputs */
+    const size_t welem = e->use_w8a16 ? 1u : 2u;
+    const uint32_t wn_rows[13] = { 3 * D, D, D, 2 * D, D, D, D, D, D, D, D, D, D };
+    size_t wsz[13] = {
+        (size_t)3 * D * D * welem, (size_t)D * D * welem, (size_t)D * D * welem,
+        (size_t)2 * D * CD * welem, (size_t)D * D * welem,
+        (size_t)D * D * welem, (size_t)D * D * welem, (size_t)D * D * welem, (size_t)D * D * welem,
+        (size_t)D * D * welem, (size_t)D * D * welem, (size_t)D * D * welem, (size_t)D * D * welem
+    };
+    for (int s = 0; s < 2; s++) {
+        for (int i = 0; i < 13; i++) {
+            if (ahwb_alloc(&e->api, e->createAHWB, &e->wmem[s][i], wsz[i]) != 0) {
+                LOGE("AHWB wmem[%d][%d] alloc failed", s, i); deng_free(e); return NULL;
+            }
+            if (e->use_w8a16) {
+                e->wsc[s][i] = calloc(wn_rows[i], 2);
+                if (!e->wsc[s][i]) { deng_free(e); return NULL; }
+            }
+        }
+        if (ahwb_alloc(&e->api, e->createAHWB, &e->xmem[s], (size_t)T * D * 2) != 0) {
+            LOGE("AHWB xmem[%d] alloc failed", s); deng_free(e); return NULL;
+        }
+    }
+    if (ahwb_alloc(&e->api, e->createAHWB, &e->ctx_mem, (size_t)C * CD * 2) != 0 ||
+        ahwb_alloc(&e->api, e->createAHWB, &e->cos_mem, (size_t)T * 64 * 2) != 0 ||
+        ahwb_alloc(&e->api, e->createAHWB, &e->sin_mem, (size_t)T * 64 * 2) != 0 ||
+        ahwb_alloc(&e->api, e->createAHWB, &e->mask_mem, (size_t)T * 2) != 0) {
+        LOGE("AHWB aux alloc failed"); deng_free(e); return NULL;
+    }
+
+    const size_t total_elems = (size_t)D * D * 6 + (size_t)CD * D * 2 + (size_t)D * F * 2;
+    e->raw_wbytes = kd_wbytes(total_elems, e->fmt);
+    e->raw_wbuf = malloc(e->raw_wbytes);
+    e->mlp_tmp = malloc((size_t)F * D * 2);
+    if (!e->raw_wbuf || !e->mlp_tmp) { deng_free(e); return NULL; }
+
+    LOGI("open OK: %d blocks, T=%d C=%d fmt=%s path=%s %s L1=%u KB | %s %.1f ms (cache %.1f KB) | avail=%lld MB rss=%lld MB",
+         nb, T, C, e->fmt == 1 ? "q8" : e->fmt == 2 ? "q4" : e->fmt == 3 ? "i8" : "fp16",
+         e->use_w8a16 ? "w8a16" : "fp16", e->api.mdla_tag, e->l1_kb,
+         e->cache_hit ? "cache-restore" : "compile", e->last_compile_ms,
+         e->cache_bytes / 1024.0, read_mem_avail_mb(), read_rss_mb());
+    return e;
+}
+
+static int deng_step_impl(
+    DEng *e, const float *pat, const float *ctx, const float *cs, const float *sn,
+    int kvalid, const float *mods, const float *fmod, float *res
+) {
+    const int maxT = e->T, C = e->C, nb = e->nb, D = 2048, CD = 1024, DH = 128;
+    double ts0 = now_ms();
+    atomic_store(&e->done, 0);
+
+    /* Automatically pick exact T=kvalid NO-MASK graph (eliminates +216 ms/blk broadcast mask overhead!) */
+    int want_T = maxT, want_mask = 0;
+    if (kvalid > 0 && kvalid <= maxT) {
+        if ((kvalid % 4) == 0) { want_T = kvalid; want_mask = 0; }
+        else {
+            want_T = (kvalid + 3) & ~3;
+            if (want_T > maxT) want_T = maxT;
+            want_mask = (kvalid < want_T) ? 1 : 0;
+        }
+    }
+    if (deng_ensure_graph(e, want_T, want_mask) != 0) return -5;
+    const int T = e->cur_T;
+
+    /* Prefetch block 0 in background while doing embed + aux input updates */
+    PrefetchArg pf0 = { e, 0, 0, 0 };
+    pthread_t th0;
+    int pf0_active = (e->loaded_blk[0] != 0);
+    if (pf0_active) pthread_create(&th0, NULL, prefetch_fn, &pf0);
+
+    /* Update ctx AHWB if changed */
+    uint64_t ch = hash_f32(ctx, (size_t)C * CD);
+    if (ch != e->ctx_hash) {
+        void *p = NULL;
+        if (AHardwareBuffer_lock(e->ctx_mem.buf, AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN, -1, NULL, &p) == 0 && p) {
+            uint16_t *dst = (uint16_t *)p;
+            for (size_t i = 0; i < (size_t)C * CD; i++) dst[i] = f2h(ctx[i]);
+            AHardwareBuffer_unlock(e->ctx_mem.buf, NULL);
+            e->ctx_hash = ch;
+        }
+    }
+    /* Update cos/sin AHWB if changed */
+    uint64_t rh = hash_f32(cs, (size_t)T * 64) ^ (hash_f32(sn, (size_t)T * 64) * 1099511628211ULL) ^ (uint64_t)T;
+    if (rh != e->rope_hash) {
+        void *pc = NULL, *ps = NULL;
+        if (AHardwareBuffer_lock(e->cos_mem.buf, AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN, -1, NULL, &pc) == 0 && pc) {
+            uint16_t *dc = (uint16_t *)pc;
+            for (size_t i = 0; i < (size_t)T * 64; i++) dc[i] = f2h(cs[i]);
+            AHardwareBuffer_unlock(e->cos_mem.buf, NULL);
+        }
+        if (AHardwareBuffer_lock(e->sin_mem.buf, AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN, -1, NULL, &ps) == 0 && ps) {
+            uint16_t *ds = (uint16_t *)ps;
+            for (size_t i = 0; i < (size_t)T * 64; i++) ds[i] = f2h(sn[i]);
+            AHardwareBuffer_unlock(e->sin_mem.buf, NULL);
+        }
+        e->rope_hash = rh;
+    }
+    /* Update SA key-padding mask AHWB only if masked graph is active */
+    if (e->cur_mask && kvalid != e->last_kvalid) {
+        void *pm = NULL;
+        if (AHardwareBuffer_lock(e->mask_mem.buf, AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN, -1, NULL, &pm) == 0 && pm) {
+            uint16_t *dm = (uint16_t *)pm;
+            uint16_t zero_h = f2h(0.0f), neg_h = f2h(-10000.0f);
+            for (int t = 0; t < T; t++) dm[t] = (t < kvalid) ? zero_h : neg_h;
+            AHardwareBuffer_unlock(e->mask_mem.buf, NULL);
+            e->last_kvalid = kvalid;
+        }
+    }
+
+    /* CPU 4-thread embed -> xmem[0] */
+    double te0 = now_ms();
+    void *x0_ptr = NULL;
+    if (AHardwareBuffer_lock(e->xmem[0].buf, AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN, -1, NULL, &x0_ptr) != 0 || !x0_ptr) {
+        if (pf0_active) pthread_join(th0, NULL);
+        return -3;
+    }
+    {
+        pthread_t wth[4]; EmbedJob ej[4];
+        for (int k = 0; k < 4; k++) {
+            ej[k] = (EmbedJob){ pat, e->wemb, (uint16_t *)x0_ptr, T * k / 4, T * (k + 1) / 4, D };
+            pthread_create(&wth[k], NULL, embed_worker, &ej[k]);
+        }
+        for (int k = 0; k < 4; k++) pthread_join(wth[k], NULL);
+    }
+    AHardwareBuffer_unlock(e->xmem[0].buf, NULL);
+    double embed_ms = now_ms() - te0;
+
+    if (pf0_active) { pthread_join(th0, NULL); if (pf0.err) return -2; }
+
+    /* Run all nb blocks on MDLA with double-buffered weight prefetch */
+    uint16_t sh_h[3][2048], sc_h[3][2048], gt_h[3][2048];
+    const size_t x_bytes = (size_t)T * D * 2;
+    const size_t rope_bytes = (size_t)T * 64 * 2;
+    double mdla_ms = 0.0, wait_ms = 0.0;
+    int err = 0;
+
+    for (int i = 0; i < nb && !err; i++) {
+        if (atomic_load(&g_abort)) { err = -99; break; }
+        int cur_slot = i & 1;
+        int nxt_slot = (i + 1) & 1;
+
+        /* Start prefetching next block (or block 0 for next step after last block) */
+        int nxt_blk = (i + 1 < nb) ? (i + 1) : 0;
+        int do_pf = (e->loaded_blk[nxt_slot] != nxt_blk) && (i + 1 < nb || (nb % 2 == 0));
+        PrefetchArg pfn = { e, nxt_blk, nxt_slot, 0 };
+        pthread_t thn;
+        if (do_pf) pthread_create(&thn, NULL, prefetch_fn, &pfn);
+
+        /* Prepare block i fp16 modulations (shift, 1+scale, gate/16) */
+        const float *bm = mods + (size_t)i * 9 * D;
+        for (int m = 0; m < 3; m++) {
+            for (int d = 0; d < D; d++) {
+                sh_h[m][d] = f2h(bm[(m * 3 + 0) * D + d]);
+                sc_h[m][d] = f2h(1.0f + bm[(m * 3 + 1) * D + d]);
+                gt_h[m][d] = f2h(bm[(m * 3 + 2) * D + d] / 16.0f);
+            }
+        }
+        const uint16_t *nrm = e->norms_h + (size_t)i * 4 * DH;
+
+        NeuronExecution *exe = NULL;
+        err = e->api.Execution_create(e->cmp, &exe);
+        if (!err && e->api.Execution_setBoostHint) e->api.Execution_setBoostHint(exe, 100);
+        if (!err && e->api.Execution_setPreference) e->api.Execution_setPreference(exe, ANEURALNETWORKS_PREFER_SUSTAINED_SPEED);
+        int idx = 0;
+        if (!err) err = e->api.Execution_setInputFromMemory(exe, idx++, NULL, e->xmem[cur_slot].mem, 0, x_bytes);
+        if (!err) err = e->api.Execution_setInputFromMemory(exe, idx++, NULL, e->ctx_mem.mem, 0, e->ctx_mem.bytes);
+        if (!err) err = e->api.Execution_setInputFromMemory(exe, idx++, NULL, e->cos_mem.mem, 0, rope_bytes);
+        if (!err) err = e->api.Execution_setInputFromMemory(exe, idx++, NULL, e->sin_mem.mem, 0, rope_bytes);
+        if (!err && e->cur_mask) err = e->api.Execution_setInputFromMemory(exe, idx++, NULL, e->mask_mem.mem, 0, (size_t)T * 2);
+        for (int m = 0; m < 3 && !err; m++) {
+            err = e->api.Execution_setInput(exe, idx++, NULL, sh_h[m], D * 2);
+            if (!err) err = e->api.Execution_setInput(exe, idx++, NULL, sc_h[m], D * 2);
+            if (!err) err = e->api.Execution_setInput(exe, idx++, NULL, gt_h[m], D * 2);
+        }
+        for (int m = 0; m < 4 && !err; m++) {
+            err = e->api.Execution_setInput(exe, idx++, NULL, nrm + m * DH, DH * 2);
+        }
+        for (int w = 0; w < 13 && !err; w++) {
+            err = e->api.Execution_setInputFromMemory(exe, idx++, NULL, e->wmem[cur_slot][w].mem, 0, e->wmem[cur_slot][w].bytes);
+        }
+        if (e->use_w8a16) {
+            const uint32_t wn_rows[13] = { 3 * D, D, D, 2 * D, D, D, D, D, D, D, D, D, D };
+            for (int w = 0; w < 13 && !err; w++) {
+                err = e->api.Execution_setInput(exe, idx++, NULL, e->wsc[cur_slot][w], (size_t)wn_rows[w] * 2);
+            }
+        }
+        uint16_t lns_h = f2h((i < 2) ? 1.0f : 0.03125f);
+        for (int m = 0; m < 3 && !err; m++) {
+            err = e->api.Execution_setInput(exe, idx++, NULL, &lns_h, 2);
+        }
+        if (!err) err = e->api.Execution_setOutputFromMemory(exe, 0, NULL, e->xmem[nxt_slot].mem, 0, x_bytes);
+
+        double tm0 = now_ms();
+        if (!err) err = e->api.Execution_compute(exe);
+        mdla_ms += now_ms() - tm0;
+        if (exe) e->api.Execution_free(exe);
+
+        double tw0 = now_ms();
+        if (do_pf) { pthread_join(thn, NULL); if (!err && pfn.err) err = -2; }
+        wait_ms += now_ms() - tw0;
+
+        if (!err) atomic_store(&e->done, i + 1);
+        else LOGE("block %d failed rc=%d", i, err);
+    }
+
+    if (err) return err;
+
+    /* CPU 4-thread final -> res[T, 64] */
+    double tf0 = now_ms();
+    int fin_slot = nb & 1;
+    void *xf_ptr = NULL;
+    if (AHardwareBuffer_lock(e->xmem[fin_slot].buf, AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN, -1, NULL, &xf_ptr) != 0 || !xf_ptr) return -4;
+    {
+        pthread_t wth[4]; FinalJob fj[4];
+        for (int k = 0; k < 4; k++) {
+            fj[k] = (FinalJob){ (const uint16_t *)xf_ptr, fmod, e->wfin, res, T * k / 4, T * (k + 1) / 4, D };
+            pthread_create(&wth[k], NULL, final_worker, &fj[k]);
+        }
+        for (int k = 0; k < 4; k++) pthread_join(wth[k], NULL);
+    }
+    AHardwareBuffer_unlock(e->xmem[fin_slot].buf, NULL);
+    if (T < maxT) memset(res + (size_t)T * 64, 0, (size_t)(maxT - T) * 64 * sizeof(float));
+    double final_ms = now_ms() - tf0;
+
+    LOGI("anima step (T=%d mask=%d): total %.2fs (mdla %.2fs = %.1f ms/blk, io_wait %.1f ms, embed %.1f ms, final %.1f ms) | avail=%lld MB rss=%lld MB",
+         T, e->cur_mask, (now_ms() - ts0) / 1e3, mdla_ms / 1e3, mdla_ms / nb, wait_ms, embed_ms, final_ms,
+         read_mem_avail_mb(), read_rss_mb());
+    return 0;
+}
+
+/* ---------------- JNI Exports for DEngine ---------------- */
+JNIEXPORT jstring JNICALL Java_dev_kroma_open_DEngine_nHwInfo(JNIEnv *env, jclass cls) {
+    (void)cls;
+    NeuronAPI api;
+    char buf[256];
+    if (neuron_api_load(&api) != 0) {
+        snprintf(buf, sizeof(buf), "NeuronAdapter unavailable (%s)", dlerror() ? dlerror() : "not found");
+    } else {
+        uint32_t l1 = 0;
+        if (api.getL1MemorySizeKb) api.getL1MemorySizeKb(&l1);
+        const char *desc = NULL;
+        if (api.mdla && api.Device_getDescription) api.Device_getDescription(api.mdla, &desc);
+        snprintf(buf, sizeof(buf), "Neuron %u.%u.%u (%s) · %s (%s) · L1 %u KB",
+                 api.version.major, api.version.minor, api.version.patch,
+                 api.lib_name, api.mdla_name ? api.mdla_name : "no-mdla",
+                 desc ? desc : "-", l1);
+    }
+    return (*env)->NewStringUTF(env, buf);
+}
+
+JNIEXPORT jlong JNICALL Java_dev_kroma_open_DEngine_nOpen(
+    JNIEnv *env, jclass cls, jstring jdir, jstring jwdir, jint nb, jint tokens, jint ctx
+) {
+    (void)cls;
+    const char *dir = (*env)->GetStringUTFChars(env, jdir, NULL);
+    const char *wdir = (*env)->GetStringUTFChars(env, jwdir, NULL);
+    DEng *e = deng_open_impl(dir, wdir, nb, tokens, ctx);
+    (*env)->ReleaseStringUTFChars(env, jdir, dir);
+    (*env)->ReleaseStringUTFChars(env, jwdir, wdir);
+    return (jlong)(intptr_t)e;
+}
+
+JNIEXPORT jint JNICALL Java_dev_kroma_open_DEngine_nStep(
+    JNIEnv *env, jclass cls, jlong jh, jfloatArray jpat, jfloatArray jctx,
+    jfloatArray jcos, jfloatArray jsin, jint kvalid, jfloatArray jmods, jfloatArray jfmod, jfloatArray jres
+) {
+    (void)cls;
+    DEng *e = (DEng *)(intptr_t)jh;
+    if (!e) return -1;
+    float *pat  = (*env)->GetFloatArrayElements(env, jpat, NULL);
+    float *ctx  = (*env)->GetFloatArrayElements(env, jctx, NULL);
+    float *cs   = (*env)->GetFloatArrayElements(env, jcos, NULL);
+    float *sn   = (*env)->GetFloatArrayElements(env, jsin, NULL);
+    float *mods = (*env)->GetFloatArrayElements(env, jmods, NULL);
+    float *fmod = (*env)->GetFloatArrayElements(env, jfmod, NULL);
+    float *res  = (*env)->GetFloatArrayElements(env, jres, NULL);
+
+    int r = deng_step_impl(e, pat, ctx, cs, sn, kvalid, mods, fmod, res);
+
+    (*env)->ReleaseFloatArrayElements(env, jpat,  pat,  JNI_ABORT);
+    (*env)->ReleaseFloatArrayElements(env, jctx,  ctx,  JNI_ABORT);
+    (*env)->ReleaseFloatArrayElements(env, jcos,  cs,   JNI_ABORT);
+    (*env)->ReleaseFloatArrayElements(env, jsin,  sn,   JNI_ABORT);
+    (*env)->ReleaseFloatArrayElements(env, jmods, mods, JNI_ABORT);
+    (*env)->ReleaseFloatArrayElements(env, jfmod, fmod, JNI_ABORT);
+    (*env)->ReleaseFloatArrayElements(env, jres,  res,  r == 0 ? 0 : JNI_ABORT);
+    return r;
+}
+
+JNIEXPORT jint JNICALL Java_dev_kroma_open_DEngine_nProgress(JNIEnv *env, jclass cls, jlong jh) {
+    (void)env; (void)cls;
+    DEng *e = (DEng *)(intptr_t)jh;
+    return e ? atomic_load(&e->done) : 0;
+}
+
+JNIEXPORT void JNICALL Java_dev_kroma_open_DEngine_nClose(JNIEnv *env, jclass cls, jlong jh) {
+    (void)env; (void)cls;
+    deng_free((DEng *)(intptr_t)jh);
+}
+
+JNIEXPORT void JNICALL Java_dev_kroma_open_DEngine_nAbort(JNIEnv *env, jclass cls, jint v) {
+    (void)env; (void)cls;
+    atomic_store(&g_abort, v);
+}
+
+/* ---------------- DProbeActivity Benchmark Hook (dit28) ---------------- */
+JNIEXPORT jstring JNICALL Java_dev_kroma_open_DProbeActivity_nRunProbe(
+    JNIEnv *env, jclass cls, jstring jmode, jstring jdir
+) {
+    (void)cls;
+    const char *mode = (*env)->GetStringUTFChars(env, jmode, NULL);
+    const char *dir = (*env)->GetStringUTFChars(env, jdir, NULL);
+    char out[8192]; int on = 0;
+    #define P(...) do { on += snprintf(out + on, sizeof(out) - (size_t)on, __VA_ARGS__); } while (0)
+
+    if (strcmp(mode, "dit28") == 0) {
+        char ed[640], cfile[680];
+        snprintf(ed, sizeof(ed), "%s/anima_bundle/engine", dir);
+        snprintf(cfile, sizeof(cfile), "%s/kd_anima_t4096_c512_v4.bin", ed);
+        unlink(cfile); /* Measure cold compile first! */
+
+        P("=== Metheus-D Anima DiT Benchmark (28 blocks, T=4096, C=512) ===\n");
+        P("Before open: MemAvailable=%lld MB, RSS=%lld MB\n", read_mem_avail_mb(), read_rss_mb());
+
+        DEng *e1 = deng_open_impl(ed, "", 28, 4096, 512);
+        if (!e1) { P("COLD OPEN FAILED\n"); goto done; }
+        P("Cold open: compile=%.1f ms, cache=%zu B (%.2f KB), MemAvailable=%lld MB, RSS=%lld MB\n",
+          e1->last_compile_ms, e1->cache_bytes, e1->cache_bytes / 1024.0, read_mem_avail_mb(), read_rss_mb());
+        deng_free(e1);
+
+        DEng *e2 = deng_open_impl(ed, "", 28, 4096, 512);
+        if (!e2) { P("WARM OPEN FAILED\n"); goto done; }
+        P("Warm open (cache restore): hit=%d, time=%.1f ms, cache=%zu B, MemAvailable=%lld MB, RSS=%lld MB\n",
+          e2->cache_hit, e2->last_compile_ms, e2->cache_bytes, read_mem_avail_mb(), read_rss_mb());
+
+        /* Run 2 full 28-block steps to measure warm steady-state step time & check NaN/RMS */
+        float *pat = calloc((size_t)4096 * 68, 4);
+        float *ctx = calloc((size_t)512 * 1024, 4);
+        float *cos = calloc((size_t)4096 * 64, 4);
+        float *sin = calloc((size_t)4096 * 64, 4);
+        float *mods = calloc((size_t)28 * 9 * 2048, 4);
+        float *fmod = calloc((size_t)2 * 2048, 4);
+        float *res = calloc((size_t)4096 * 64, 4);
+        srand(42);
+        for (size_t i = 0; i < (size_t)4096 * 68; i++) pat[i] = ((rand() % 2001) - 1000) / 1000.f;
+        for (size_t i = 0; i < (size_t)512 * 1024; i++) ctx[i] = ((rand() % 2001) - 1000) / 2000.f;
+        for (size_t i = 0; i < (size_t)4096 * 64; i++) cos[i] = 1.0f;
+
+        for (int s = 0; s < 2; s++) {
+            double t0 = now_ms();
+            int r = deng_step_impl(e2, pat, ctx, cos, sin, 4096, mods, fmod, res);
+            double dt = now_ms() - t0;
+            int nnan = 0; double sq = 0; float mx = 0;
+            for (size_t i = 0; i < (size_t)4096 * 64; i++) {
+                if (!isfinite(res[i])) nnan++;
+                else { float a = fabsf(res[i]); if (a > mx) mx = a; sq += (double)res[i] * res[i]; }
+            }
+            P("Step %d (28 blocks): rc=%d | %.2f s (%.1f ms/blk) | rms=%.4f max=%.3f nan=%d | avail=%lld MB rss=%lld MB\n",
+              s, r, dt / 1e3, dt / 28.0, sqrt(sq / (4096.0 * 64.0)), mx, nnan, read_mem_avail_mb(), read_rss_mb());
+        }
+        free(pat); free(ctx); free(cos); free(sin); free(mods); free(fmod); free(res);
+        deng_free(e2);
+    } else {
+        P("unknown mode: %s\n", mode);
+    }
+
+done:
+    (*env)->ReleaseStringUTFChars(env, jmode, mode);
+    (*env)->ReleaseStringUTFChars(env, jdir, dir);
+    return (*env)->NewStringUTF(env, out);
+}
+
+#include "kd_kte.inc"
+#include "kd_vdec.inc"
+#include "kd_klein.inc"

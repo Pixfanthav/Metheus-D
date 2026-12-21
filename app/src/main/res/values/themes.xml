@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- the app's background from the first frame on (the platform's grey showed for a moment before the screen was drawn) -->
+    <color name="kroma_bg">#16171B</color>
+    <color name="kroma_bg_light">#F4F5F7</color>
+    <!-- the icon's orange (Look.accent), so the platform's dialogs, switches and fields are not its teal -->
+    <color name="kroma_accent">#FA6F50</color>
+    <color name="kroma_accent_light">#E25838</color>
+    <style name="Kroma" parent="@android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/kroma_bg</item>
+        <item name="android:colorBackground">@color/kroma_bg</item>
+        <item name="android:colorAccent">@color/kroma_accent</item>
+        <item name="android:colorPrimary">@color/kroma_bg</item>
+        <item name="android:statusBarColor">@color/kroma_bg</item>
+        <item name="android:navigationBarColor">@color/kroma_bg</item>
+    </style>
+    <style name="Kroma.Light" parent="@android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">@color/kroma_bg_light</item>
+        <item name="android:colorBackground">@color/kroma_bg_light</item>
+        <item name="android:colorAccent">@color/kroma_accent_light</item>
+        <item name="android:colorPrimary">@color/kroma_bg_light</item>
+        <item name="android:statusBarColor">@color/kroma_bg_light</item>
+        <item name="android:navigationBarColor">@color/kroma_bg_light</item>
+    </style>
+    <!-- the other palettes (Look.palettes): only the accent changes; each takes its parent's dark or light look -->
+    <style name="Kroma.Ice"><item name="android:colorAccent">#A6D8F7</item></style>
+    <style name="Kroma.Light.Ice"><item name="android:colorAccent">#4FA6DA</item></style>
+    <style name="Kroma.D"><item name="android:colorAccent">#FFCC3D</item></style>
+    <style name="Kroma.Light.D"><item name="android:colorAccent">#FFCC3D</item></style>
+</resources>

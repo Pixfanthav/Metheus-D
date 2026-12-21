@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Kroma" parent="@android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/kroma_bg</item>
+        <item name="android:colorBackground">@color/kroma_bg</item>
+        <item name="android:colorAccent">@color/kroma_accent</item>
+        <item name="android:colorPrimary">@color/kroma_bg</item>
+        <item name="android:statusBarColor">@color/kroma_bg</item>
+        <item name="android:navigationBarColor">@color/kroma_bg</item>
+        <item name="android:windowSplashScreenBackground">@color/kroma_bg</item>
+    </style>
+    <style name="Kroma.Light" parent="@android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">@color/kroma_bg_light</item>
+        <item name="android:colorBackground">@color/kroma_bg_light</item>
+        <item name="android:colorAccent">@color/kroma_accent_light</item>
+        <item name="android:colorPrimary">@color/kroma_bg_light</item>
+        <item name="android:statusBarColor">@color/kroma_bg_light</item>
+        <item name="android:navigationBarColor">@color/kroma_bg_light</item>
+        <item name="android:windowSplashScreenBackground">@color/kroma_bg_light</item>
+    </style>
+</resources>

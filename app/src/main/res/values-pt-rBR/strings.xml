@@ -1,0 +1,407 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Português (Brasil). Translated by the author, not checked by a native speaker: corrections are welcome.
+     %1$s, %2$s ... are values the app fills in; keep them, in any order. Licence wording is not in these files:
+     it is shown in English in every language. -->
+<resources>
+    <string name="i_have_read_and_agree">"Li e concordo com o que está acima."</string>
+    <string name="continue_button">"Continuar"</string>
+    <string name="krea_2_turbo_unquantized_fp16">"Modelos de imagem em fp16, INT8, Q4 e outros formatos, rodando só na NPU deste celular. Nada do que você digita ou gera sai do aparelho; a rede só é usada para baixar os arquivos dos modelos."</string>
+    <string name="before_you_start">"Antes de começar"</string>
+    <string name="terms_english_only">"Os termos abaixo são mostrados só em inglês."</string>
+    <string name="read_the_full_license_and">"Ler as licenças e avisos completos"</string>
+    <string name="this_app">"Este app"</string>
+    <string name="kroma_is_free_software_under">"Metheus-D é software livre sob a GNU General Public License v3."</string>
+    <string name="models_and_components">"Modelos e componentes"</string>
+    <string name="krea_2_model_license">"Licença do modelo Krea 2"</string>
+    <string name="krea_ai_s_license_for">"A licença da Krea.ai para o modelo Krea 2. Vale para o modelo, não para o código-fonte deste app."</string>
+    <string name="anima_model_license">"Licença do modelo Anima"</string>
+    <string name="circlestone_labs_license_for_the">"A licença da CircleStone Labs para o modelo Anima. Vale para o modelo, não para o código-fonte deste app."</string>
+    <string name="this_phone_s_chip_is">"O chip deste celular, %1$s, não é compatível. O Metheus roda em chips Snapdragon com NPU Hexagon v73, v75, v79 ou v81: 8 Gen 2, 8s Gen 3, 7+ Gen 3 (v73), 8 Gen 3 (v75), 8 Elite (v79) e 8 Elite Gen 5 / 8 Gen 5 (v81). O motor é compilado separadamente para cada geração de NPU."</string>
+    <string name="send_the_log">"Enviar o log"</string>
+    <string name="download_on_wi_fi_only">"Baixar só no Wi-Fi"</string>
+    <string name="free_storage">"Espaço livre %1$s"</string>
+    <string name="to_download_free_storage">"A baixar %1$s  ·  espaço livre %2$s"</string>
+    <string name="get_the_model_list">"Obter a lista de modelos"</string>
+    <string name="download">"Baixar %1$s"</string>
+    <string name="apply">"Aplicar"</string>
+    <string name="done">"Concluído"</string>
+    <string name="downloaded">"Baixado · "</string>
+    <string name="not_downloaded">"Não baixado · "</string>
+    <string name="delete">"Apagar"</string>
+    <string name="delete_from_this_phone">"Apagar %1$s deste celular?"</string>
+    <string name="frees_it_can_be_downloaded">"Libera %1$s. Pode ser baixado de novo depois."</string>
+    <string name="cancel">"Cancelar"</string>
+    <string name="models_pick_at_least_one">"MODELOS  ·  escolha pelo menos um"</string>
+    <string name="options">"OPÇÕES"</string>
+    <string name="always_included">"DOWNLOADS NECESSÁRIOS"</string>
+    <string name="shared_files">"Arquivos compartilhados"</string>
+    <string name="reading_the_model_list">"Carregando a lista de modelos…"</string>
+    <string name="failed">"Falhou: "</string>
+    <string name="not_on_wi_fi">"Sem Wi-Fi."</string>
+    <string name="remove_from_this_phone">"Remover deste celular?"</string>
+    <string name="frees_they_can_be_downloaded">"Libera %1$s. Podem ser baixados de novo depois."</string>
+    <string name="remove">"Remover"</string>
+    <string name="pause">"Pausar"</string>
+    <string name="not_enough_storage_to_download">"Espaço insuficiente: é preciso baixar %1$s e há %2$s livres."</string>
+    <string name="about_min_left">" · faltam cerca de %1$s min"</string>
+    <string name="models_are_ready">"Os modelos estão prontos"</string>
+    <string name="paused_press_again_to_resume">"Pausado. Toque de novo para continuar de onde parou."</string>
+    <string name="models">"Modelos"</string>
+    <string name="beta">"  ·  beta"</string>
+    <string name="kroma_downloads_the_unquantized_fp16">"O Metheus baixa os modelos. Os downloads continuam se forem interrompidos, e cada arquivo é verificado."</string>
+    <string name="back">"Voltar"</string>
+    <string name="describe_the_picture_in_english">"Descreva a imagem em inglês ou traduza"</string>
+    <string name="length">"Comprimento %1$s / %2$s"</string>
+    <string name="length_too_long_the_end">"Comprimento %1$s / %2$s · longo demais: o final não chegará à imagem"</string>
+    <string name="steps">"Passos %1$s"</string>
+    <string name="seed">"Semente"</string>
+    <string name="much_slower_if_the_screen">"Muito mais lento se a tela bloquear durante a execução"</string>
+    <string name="sending_the_log_helps_even">"Enviar o log ajuda mesmo quando tudo deu certo: ele tem os tempos, não o seu prompt. Toque para enviar."</string>
+    <string name="generate">"Gerar"</string>
+    <string name="stopping_after_this_block">"Vai parar ao terminar este bloco…"</string>
+    <string name="write_a_prompt_first">"Escreva um prompt primeiro."</string>
+    <string name="is_not_runnable_in_this">"%1$s ainda não pode ser executado nesta versão."</string>
+    <string name="share">"Compartilhar"</string>
+    <string name="upscale_2">"Ampliar ×2"</string>
+    <string name="settings">"Configurações"</string>
+    <string name="aspect_ratio">"Proporção"</string>
+    <string name="m_s">"%1$s min %2$s s"</string>
+    <string name="s">"%1$s s"</string>
+    <string name="stop">"Parar"</string>
+    <string name="battery_at_stopped_charge_the">"Bateria em %1$s%%. Parado: carregue o celular e comece de novo."</string>
+    <string name="picture">"Imagem %1$s/%2$s · "</string>
+    <string name="step_about_left">"passo %1$s/%2$s · %3$s%% · faltam cerca de %4$s"</string>
+    <string name="stopped_nothing_saved_under_half">"Parado. Nada foi salvo: menos da metade dos passos foi feita."</string>
+    <string name="decoding">"Decodificando…"</string>
+    <string name="done_in_seed">"Pronto em %1$s · semente %2$s"</string>
+    <string name="stopped">"Parado."</string>
+    <string name="play_the_song">"Reproduzir a música"</string>
+    <string name="error">"Erro: "</string>
+    <string name="nsettings_send_the_log">"\nConfigurações → Enviar o log."</string>
+    <string name="picture_s_saved">"%1$s imagem(ns) salva(s)"</string>
+    <string name="upscaling">"Ampliando %1$s/%2$s"</string>
+    <string name="upscaled_to">"Ampliada para %1$s×%2$s"</string>
+    <string name="language">"Idioma"</string>
+    <string name="license_and_notices">"Licenças e avisos"</string>
+    <string name="year_of_birth">"Ano de nascimento"</string>
+    <string name="i_am_an_adult">"Sou maior de idade."</string>
+    <string name="show_adult_content">"Mostrar conteúdo adulto"</string>
+    <string name="next">"Próximo"</string>
+    <string name="enter_your_year_of_birth">"Digite o seu ano de nascimento."</string>
+    <string name="this_is_available_to_adults">"Disponível só para maiores de idade."</string>
+    <string name="tick_i_am_an_adult">"Marque \"Sou maior de idade\"."</string>
+    <string name="confirm">"Confirmar"</string>
+    <string name="pictures_the_classifier_rates_as">"Imagens que o classificador avaliar como conteúdo adulto também serão mostradas e salvas. Conteúdo envolvendo menores continua bloqueado. Você é responsável pelo que gerar."</string>
+    <string name="turn_on">"Ligar"</string>
+    <string name="preparing">"Preparando…"</string>
+    <string name="progress">"Progresso"</string>
+    <string name="kroma_is_working">"O Metheus está trabalhando"</string>
+    <string name="prompt_too_long_only_the">"Prompt longo demais: só os primeiros %1$s de %2$s tokens são usados"</string>
+    <string name="prompt_refused_nreason_it_combines">"Prompt recusado.\nMotivo: ele combina um menor com conteúdo sexual. A política proíbe, sem exceção, conteúdo sexual envolvendo menores.\n"</string>
+    <string name="ratio_not_available">"Esta proporção não está disponível para %1$s."</string>
+    <string name="save">"Salvar"</string>
+    <string name="save_n">"Salvar todas (%1$s)"</string>
+    <string name="saved_to_gallery">"%1$s imagem(ns) salva(s) em Pictures/Metheus."</string>
+    <string name="not_saved_yet">"Ainda não foi salva: toque em Salvar para mantê-la."</string>
+    <string name="picture_s_ready">"%1$s imagem(ns) pronta(s)"</string>
+    <string name="uninstall_deletes_models">"Os modelos ficam dentro do app. Desinstalar o Metheus também os apaga."</string>
+    <string name="free_memory">"Memória livre %1$s"</string>
+    <string name="close_other_apps">"Fechar outros apps"</string>
+    <string name="memory_freed">"Memória livre %1$s → %2$s"</string>
+    <string name="more_memory_is_faster">"Com mais memória livre, mais do modelo fica carregado e as imagens saem mais rápido."</string>
+    <string name="lora_off">"LoRA: desligada"</string>
+    <string name="lora_on">"LoRA: %1$s · %2$s"</string>
+    <string name="no_lora">"Sem LoRA"</string>
+    <string name="add_a_lora_file">"Adicionar um arquivo LoRA"</string>
+    <string name="lora_help">"Escolha uma LoRA .safetensors feita para o modelo mostrado na tela principal. Ela é convertida neste celular. Toque e segure um nome para apagá-la."</string>
+    <string name="converting_the_lora">"Convertendo a LoRA…"</string>
+    <string name="preparing_the_lora">"Preparando a LoRA…"</string>
+    <string name="lora_added">"LoRA adicionada: %1$s · %2$s camadas"</string>
+    <string name="lora_left_out">" · %1$s não aplicáveis, deixadas de fora"</string>
+    <string name="lora_plain_only">"este formato de LoRA não pode ser convertido no celular."</string>
+    <string name="report_this_picture">"Denunciar esta imagem"</string>
+    <string name="report_include_prompt">"Incluir meu prompt"</string>
+    <string name="report_what_is_sent">"Use quando o modelo fizer algo que não devia. Um texto curto é preparado com o modelo, o tamanho, os passos, a semente e a pontuação do filtro de conteúdo; você escolhe para onde enviar. A imagem não é anexada."</string>
+    <string name="find_a_lora">"Buscar uma LoRA online"</string>
+    <string name="lora_browse_help">"LoRAs do Civitai ou do Hugging Face para este modelo. Toque em uma para baixar e converter. Cada uma tem a própria licença e termos de uso: veja a página dela."</string>
+    <string name="search">"Buscar"</string>
+    <string name="searching">"Buscando…"</string>
+    <string name="nothing_found">"Nada encontrado."</string>
+    <string name="more">"Mais"</string>
+    <string name="sort_downloads">"Mais baixadas"</string>
+    <string name="sort_rating">"Mais bem avaliadas"</string>
+    <string name="sort_newest">"Mais recentes"</string>
+    <string name="lora_hit_line">"%1$d downloads · %2$d MB · %3$s"</string>
+    <string name="lora_download_ask">"Baixar %1$d MB e converter neste celular? De %2$s."</string>
+    <string name="lora_downloading">"Baixando a LoRA: %1$d / %2$d MB"</string>
+    <string name="lora_needs_login">"o autor exige login no Civitai para este arquivo. Baixe no navegador e use \"Adicionar um arquivo LoRA\"."</string>
+    <string name="open_the_page">"Abrir a página"</string>
+    <string name="download_it">"Baixar"</string>
+    <string name="lora_login_needed">"requer login"</string>
+    <string name="civitai_key">"Chave de API do Civitai"</string>
+    <string name="civitai_key_off">"Chave de API do Civitai: não definida"</string>
+    <string name="civitai_key_on">"Chave de API do Civitai: definida"</string>
+    <string name="civitai_key_hint">"Chave de API"</string>
+    <string name="civitai_key_help">"Alguns autores só permitem download para usuários logados. Crie uma chave de API nas configurações da sua conta do Civitai e cole aqui; assim esses arquivos também baixam no app. A chave fica neste celular e só é enviada para civitai.com. Deixe o campo vazio para removê-la."</string>
+    <string name="picture_shown_as_is">"A imagem é mostrada como está. Use Salvar para mantê-la."</string>
+    <string name="advanced_settings">"Configurações estendidas"</string>
+    <string name="adv_help">"Configurações para o modelo selecionado. Os padrões desenham igual a com este modo desligado."</string>
+    <string name="adv_sampler">"Sampler"</string>
+    <string name="adv_scheduler">"Agendador"</string>
+    <string name="adv_shift">"Shift %1$s"</string>
+    <string name="adv_cfg">"CFG %1$s"</string>
+    <string name="adv_cfg_help">"Acima de 1 o prompt negativo abaixo é usado, e cada passo roda o modelo duas vezes: uma imagem leva mais ou menos o dobro."</string>
+    <string name="adv_cfg_anima">"O Anima Turbo é feito para 1."</string>
+    <string name="adv_reset">"Restaurar padrões"</string>
+    <string name="krea_turbo">"Krea Turbo"</string>
+    <string name="reference_pictures_edit_d" formatted="false">"Imagens de referência (edição): %d"</string>
+    <string name="reference_pictures_edit_none_up_to">"Imagens de referência (edição): nenhuma (até 3)"</string>
+    <string name="start_image_set">"Imagem inicial: definida"</string>
+    <string name="start_image_none_text_to_image">"Imagem inicial: nenhuma (texto para imagem)"</string>
+    <string name="no_model_on_this_phone_yet">"Ainda não há nenhum modelo neste celular. Baixe um para começar a desenhar."</string>
+    <string name="download_models">"Baixar modelos"</string>
+    <string name="lyrics_in_parts_marked_verse_chorus">"Letra, em partes marcadas [Verse], [Chorus], [Bridge]…"</string>
+    <string name="original">"Original"</string>
+    <string name="translate">"Traduzir"</string>
+    <string name="the_translation_model_is_not_installed">"O modelo de tradução não está instalado: Configurações → Modelos → Tradução (PLaMo)."</string>
+    <string name="translating_the_prompt_plamo">"Traduzindo o prompt (PLaMo)…"</string>
+    <string name="fixed">"Fixa"</string>
+    <string name="a_song_style_above_lyrics_below">"Uma música: estilo em cima, letra embaixo"</string>
+    <string name="style_tags_e_g_pop_female">"Tags de estilo, por ex. pop, female vocal, piano, upbeat"</string>
+    <string name="pictures">"Imagens"</string>
+    <string name="presets">"Predefinições"</string>
+    <string name="stopping_at_the_end_of_this">"Vai parar ao terminar este passo…"</string>
+    <string name="write_the_style_or_the_lyrics">"Escreva primeiro o estilo ou a letra."</string>
+    <string name="mask_painted">"Máscara: pintada"</string>
+    <string name="mask_none_the_whole_picture">"Máscara: nenhuma, a imagem inteira"</string>
+    <string name="auto_2">"Auto"</string>
+    <string name="t_30_s">"30 s"</string>
+    <string name="t_1_min">"1 min"</string>
+    <string name="t_2_min">"2 min"</string>
+    <string name="t_3_min">"3 min"</string>
+    <string name="t_4_min">"4 min"</string>
+    <string name="length_of_an_instrumental_a_song">"Duração de uma instrumental (uma música com letra termina com ela)"</string>
+    <string name="songs">"Músicas"</string>
+    <string name="use_as_start">"Usar como inicial"</string>
+    <string name="this_picture_is_the_reference_now">"Esta imagem agora é a referência: escreva o que mudar"</string>
+    <string name="this_picture_is_the_start_image">"Esta imagem agora é a imagem inicial (img2img)"</string>
+    <string name="battery">"bateria"</string>
+    <string name="no_kroma_settings_in_that_picture">"Essa imagem não tem configurações do Metheus (feita em outro app, ou editada e salva de novo)."</string>
+    <string name="sdxl_1_0_license_creativeml_open">"Licença do SDXL 1.0 (CreativeML Open RAIL++-M)"</string>
+    <string name="flux_2_klein_9b_license_flux">"Licença do FLUX.2 [klein] 9B (FLUX Non-Commercial License)"</string>
+    <string name="plamo_community_license_translation">"PLaMo Community License (tradução)"</string>
+    <string name="s_has_a_hexagon_npu_but" formatted="false">"%s tem uma NPU Hexagon, mas menor que a do 8 Gen 2, da mesma geração (menos memória rápida, e o fp16 pode estar desligado na unidade de matrizes). O motor do Metheus pode ainda não rodar nele. Enviar o log mostra exatamente o que este chip tem, que é o necessário para dar suporte a ele."</string>
+    <string name="ui_preview_debug_build_nothing_is">"Prévia da interface (versão de depuração, nada é desenhado)"</string>
+    <string name="include_the_built_in_model_untick">"Incluir o modelo embutido (desmarque para usar só os fine-tunes que você importar)"</string>
+    <string name="q8_about_half_the_size_close">"Q8 (cerca de metade, próximo do FP16)"</string>
+    <string name="q4_about_a_quarter_lower_quality">"Q4 (cerca de um quarto, qualidade menor)"</string>
+    <string name="fp16_as_made_default">"FP16 (como feito, padrão)"</string>
+    <string name="weights">"Pesos: "</string>
+    <string name="press_the_button_below_to_read">"Toque o botão abaixo para obter a lista de modelos."</string>
+    <string name="later">"Depois"</string>
+    <string name="brush_s" formatted="false">"Pincel: %s"</string>
+    <string name="small">"pequeno"</string>
+    <string name="medium">"médio"</string>
+    <string name="large">"grande"</string>
+    <string name="eraser">"Borracha"</string>
+    <string name="paint">"Pintar"</string>
+    <string name="paint_over_what_to_redraw">"Pinte por cima do que quer redesenhar."</string>
+    <string name="clear">"Limpar"</string>
+    <string name="no_mask">"Sem máscara"</string>
+    <string name="ui_preview_this_phone_cannot_run">"Prévia da interface: este celular não consegue rodar os modelos, então nada é desenhado."</string>
+    <string name="no_model_on_this_phone_yet_2">"Ainda não há nenhum modelo neste celular: baixe um primeiro (pelo botão no topo ou em Configurações)."</string>
+    <string name="merging_the_lora_into_the_weights" formatted="false">"Mesclando a LoRA nos pesos: bloco %d de %d"</string>
+    <string name="reading_the_start_image">"Lendo a imagem inicial"</string>
+    <string name="reading_the_reference_pictures">"Lendo as imagens de referência…"</string>
+    <string name="writing_the_score">"Escrevendo a partitura"</string>
+    <string name="composing">"Compondo"</string>
+    <string name="rendering_the_sound">"Gerando o áudio"</string>
+    <string name="decoding_the_audio">"Decodificando o áudio"</string>
+    <string name="yue_song_so_far">"%s de música"</string>
+    <string name="yue_elapsed">"%s decorrido"</string>
+    <string name="yue_left">"faltam cerca de %s"</string>
+    <string name="yue_tokens">"%,d tokens"</string>
+    <string name="done_s_seed_d_saved_to_2" formatted="false">"Pronto em %s · semente %d · salvo em Music/Metheus"</string>
+    <string name="translated_by_plamo_s" formatted="false">"Traduzido pelo PLaMo: %s"</string>
+    <string name="saved">"Salvo"</string>
+    <string name="fit_to_screen">"Ajustar à tela"</string>
+    <string name="start_over">"Recomeçar"</string>
+    <string name="the_graph_can_t_be_changed">"Não é possível mudar o grafo enquanto algo está rodando."</string>
+    <string name="model">"Modelo"</string>
+    <string name="fine_tune_imported">"Fine-tune (importado)"</string>
+    <string name="built_in">"Embutido"</string>
+    <string name="strength_1_0_as_made">"Intensidade (1.0 = como foi feito)"</string>
+    <string name="width">"Largura"</string>
+    <string name="height">"Altura"</string>
+    <string name="multiples_of_16_area_at_most" formatted="false">"Múltiplos de 16. Área máxima de %d×%d para este modelo (Krea 1024×1024, SDXL 1,5 MP)."</string>
+    <string name="steps_2">"Passos"</string>
+    <string name="seed_empty_random">"Semente (vazia: aleatória)"</string>
+    <string name="last">"Última"</string>
+    <string name="denoise_with_vae_encode">"Denoise (com VAE encode)"</string>
+    <string name="sampler">"Sampler"</string>
+    <string name="scheduler">"Agendador"</string>
+    <string name="choose_a_picture">"Escolher uma imagem"</string>
+    <string name="another_picture">"Outra imagem"</string>
+    <string name="clear_2">"Remover"</string>
+    <string name="the_picture_appears_here_once_one">"A imagem aparece aqui quando é gerada."</string>
+    <string name="no_settings">"Sem configurações."</string>
+    <string name="size_sides_in_multiples_of_16" formatted="false">"Tamanho: lados em múltiplos de 16, área máxima de %d×%d para este modelo%s."</string>
+    <string name="sdxl_d_d_fits" formatted="false">" (SDXL: cabe %d×%d)"</string>
+    <string name="vae_encode_this_phone_has_no" formatted="false">"VAE encode: este celular não tem codificador para %d×%d (use um dos tamanhos do app)."</string>
+    <string name="lora_d_together" formatted="false">"LoRA: %d juntas"</string>
+    <string name="not_sorted">"Sem categoria"</string>
+    <string name="name">"Nome"</string>
+    <string name="rank">"Rank"</string>
+    <string name="layers">"Camadas"</string>
+    <string name="trained">"Treinamento"</string>
+    <string name="size">"Tamanho"</string>
+    <string name="trigger_words_which_follow_it_into">"Palavras-gatilho (entram no prompt ao ativar a LoRA e saem ao desativar)"</string>
+    <string name="trigger_words_tap_to_add">"Palavras-gatilho (toque para adicionar)"</string>
+    <string name="most_used_tags_tap_to_add">"tags mais usadas, toque para adicionar"</string>
+    <string name="group">"Grupo"</string>
+    <string name="note">"Nota"</string>
+    <string name="in_use">"Em uso"</string>
+    <string name="no_lora_on_this_phone_yet">"Ainda não há nenhuma LoRA neste celular."</string>
+    <string name="pick_a_safetensors_or_gguf_file">"Escolha um arquivo .safetensors ou .gguf."</string>
+    <string name="s_is_not_read_by_the" formatted="false">"O conversor ainda não lê %s."</string>
+    <string name="not_enough_space_d_gb_needed" formatted="false">"Espaço insuficiente: são necessários %d GB, há %d GB livres."</string>
+    <string name="could_not_open_the_file">"Não foi possível abrir o arquivo."</string>
+    <string name="stop_2">"Parar"</string>
+    <string name="converting_s" formatted="false">"Convertendo %s…"</string>
+    <string name="converting_s_block_d_of_d" formatted="false">"Convertendo %s: bloco %d de %d"</string>
+    <string name="s_is_ready_and_chosen_for" formatted="false">"%s está pronto e escolhido para %s."</string>
+    <string name="stopped_2">"Parado."</string>
+    <string name="could_not_get_it_ready_s" formatted="false">"Não foi possível preparar: %s"</string>
+    <string name="downloading_s_d_d_mb" formatted="false">"Baixando %s: %d / %d MB"</string>
+    <string name="bring_in_a_model">"Importar um modelo"</string>
+    <string name="an_anima_krea_2_moss_image">"Um fine-tune de Anima, Krea 2, MOSS-Image ou FLUX.2 Klein em .safetensors é convertido no celular para o motor. O modelo convertido ocupa mais ou menos o tamanho do arquivo (Q8 a metade, Q4 um quarto); um baixado da internet também guarda o download até a conversão terminar, então por um tempo ocupa o dobro. O codificador de texto e o VAE continuam sendo os embutidos. Um fine-tune que não é turbo precisa de mais passos (muitas vezes 20-30) e das próprias configurações de sampler."</string>
+    <string name="import_a_model_file">"Importar um arquivo de modelo"</string>
+    <string name="find_a_model_online">"Buscar um modelo online"</string>
+    <string name="as_they_run_nothing_written">"Em tempo de execução (nenhum arquivo é criado)"</string>
+    <string name="baked_copy_kept_fast_again_next">"Incorporada, cópia mantida (rápida da próxima vez, ocupa espaço)"</string>
+    <string name="baked_copy_removed_after">"Incorporada, cópia apagada depois"</string>
+    <string name="lora_method_s" formatted="false">"Método de LoRA: %s"</string>
+    <string name="lora_method">"Método de LoRA"</string>
+    <string name="recommended">"recomendado"</string>
+    <string name="none_of_its_files_is_in" formatted="false">"Nenhum dos arquivos está em um formato que o conversor já lê: %s"</string>
+    <string name="fp16_as_made">"fp16 (como foi feito)"</string>
+    <string name="q8_half_the_size">"Q8 (metade do tamanho)"</string>
+    <string name="int8_half_the_size_faster">"INT8 (metade do tamanho, mais rápido na NPU)"</string>
+    <string name="int8_copy_of_a_downloaded_model">"Cópia INT8 de um modelo baixado"</string>
+    <string name="no_downloaded_fp16_model_to_convert">"Nenhum modelo fp16 baixado para copiar (Anima, Krea 2, MOSS-Image ou FLUX.2 Klein)."</string>
+    <string name="q4_a_quarter_lower_quality">"Q4 (um quarto, qualidade menor)"</string>
+    <string name="convert_to">"Converter para"</string>
+    <string name="source_s" formatted="false">"origem %s"</string>
+    <string name="civitai_is_a_separate_website_its">"O Civitai é um site independente. Seus termos exigem 18 anos ou mais, é voltado a visitantes dos Estados Unidos e cada modelo tem sua própria licença (veja a página dele no Civitai). Continue apenas se tiver 18 anos ou mais."</string>
+    <string name="i_am_18_or_older">"Tenho 18 anos ou mais"</string>
+    <string name="no_usable_safetensors_file_in_s" formatted="false">"Nenhum arquivo .safetensors utilizável em %s."</string>
+    <string name="download_s_d_mb_by_s" formatted="false">"Baixar %s (%d MB) de %s e convertê-lo neste celular? Ele será escolhido para o modelo quando estiver pronto."</string>
+    <string name="models_2">"Modelos"</string>
+    <string name="fine_tunes_of_this_model_the">"Fine-tunes deste modelo. O arquivo escolhido é baixado e convertido no celular, então durante a conversão precisa do dobro do tamanho dele (ao quantizar: o modelo quantizado mais o original). Do Hugging Face só são baixados arquivos que não pedem login."</string>
+    <string name="no_model_to_draw_with_download">"Não há modelo para desenhar: baixe um em Configurações → Modelos."</string>
+    <string name="s_the_fine_tunes_need_its" formatted="false">"%s: os fine-tunes precisam do codificador de texto e do VAE dele. Em Configurações → Modelos, baixe %s com \"Incluir o modelo embutido\" desmarcado."</string>
+    <string name="no_model_to_draw_with_bring">"Não há modelo para desenhar: importe um fine-tune (a engrenagem ao lado do modelo no modo estendido) ou baixe o embutido de novo."</string>
+    <string name="delete_an_imported_model">"Apagar um modelo importado"</string>
+    <string name="pick_what_to_save_save_button">"Escolher o que salvar (botão Salvar)"</string>
+    <string name="save_every_picture_automatically">"Salvar todas as imagens automaticamente"</string>
+    <string name="saving_pictures">"Salvamento de imagens"</string>
+    <string name="you_can_change_this_in_settings">"Você pode mudar isso em Configurações."</string>
+    <string name="in_use_2">"em uso"</string>
+    <string name="use_the_built_in_model">"Usar o modelo embutido"</string>
+    <string name="use_this_model">"Usar este modelo"</string>
+    <string name="imported_models">"Modelos importados"</string>
+    <string name="used_in_extended_mode">"usado no modo estendido"</string>
+    <string name="lora_merged_into_the_weights_made">"LoRA mesclada nos pesos, refeita quando necessário"</string>
+    <string name="prepared_copies">"Cópias preparadas"</string>
+    <string name="unfinished_downloads_and_conversions">"Downloads e conversões não concluídos"</string>
+    <string name="d_items" formatted="false">"%d itens"</string>
+    <string name="unfinished_files">"arquivos não concluídos"</string>
+    <string name="free_on_this_phone_s" formatted="false">"Livre neste celular: %s"</string>
+    <string name="nothing_besides_the_model_packs">"Nada além dos pacotes de modelos."</string>
+    <string name="imported_models_loras_and_other_files">"Modelos importados, LoRAs e outros arquivos"</string>
+    <string name="tap_an_item_to_use_or">"Toque em um item para usá-lo ou apagá-lo."</string>
+    <string name="none_saved_yet">"Nenhum salvo ainda."</string>
+    <string name="read_from_a_picture">"Ler de uma imagem"</string>
+    <string name="save_the_current_one">"Salvar as configurações atuais"</string>
+    <string name="negative_prompt_used_when_cfg_1">"Prompt negativo (usado quando CFG &gt; 1, nas configurações estendidas)"</string>
+    <string name="this_model_samples_in_its_own">"Este modelo faz a amostragem do seu jeito fixo (YuE2: o do próprio modelo de músicas). As configurações de sampler valem para os outros modelos."</string>
+    <string name="these_apply_to_moss_image_turbo">"Valem para o MOSS-Image. 'Turbo 8 steps' e 'Turbo 4 steps' são o turbo HaDeS (uma LoRA sobre o modelo; Euler, shift 5, CFG 1, tudo fixo; 8 passos desenha mais limpo, 4 é cerca de duas vezes mais rápido). Os outros rodam o modelo como foi lançado (SFT, ou um fine-tune dele): normalmente CFG 3, shift 5, 20-50 passos. Com CFG acima de 1 o modelo roda duas vezes por passo."</string>
+    <string name="these_apply_to_krea_2_the">"Valem para o Krea 2. 'Krea Turbo' no agendador é o cronograma em que o modelo turbo foi destilado. O Krea 2 Turbo é destilado para Euler nele com CFG 1: as outras opções são para um Krea 2 que não é turbo (raw), ou para testar. Com CFG acima de 1 o modelo roda duas vezes por passo."</string>
+    <string name="these_apply_to_anima_a_turbo">"Valem para o Anima. Um modelo turbo é destilado para os seus padrões (ER-SDE, simple): as outras opções são para fine-tunes que não são turbo, e costumam piorar um modelo turbo."</string>
+    <string name="turbo_8_steps">"Turbo 8 steps"</string>
+    <string name="turbo_4_steps">"Turbo 4 steps"</string>
+    <string name="settings_read_from_the_picture_s" formatted="false">"Configurações lidas da imagem: %s"</string>
+    <string name="split_in_parts">"dividido em partes"</string>
+    <string name="not_readable_yet">"ainda não compatível"</string>
+    <string name="prompt">"Prompt"</string>
+    <string name="negative">"Negativo"</string>
+    <string name="size_2">"Tamanho"</string>
+    <string name="start_image">"Imagem inicial"</string>
+    <string name="vae_encode">"VAE encode"</string>
+    <string name="vae_decode">"VAE decode"</string>
+    <string name="upscale_2_2">"Ampliar ×2"</string>
+    <string name="image">"Imagem"</string>
+    <string name="add_an_image_node">"Adicione um nó Imagem."</string>
+    <string name="the_image_node_needs_a_vae">"O nó Imagem precisa de um VAE decode antes."</string>
+    <string name="vae_decode_needs_a_sampler">"VAE decode precisa de um Sampler."</string>
+    <string name="the_sampler_needs_a_model">"O Sampler precisa de um Modelo."</string>
+    <string name="the_sampler_needs_a_prompt">"O Sampler precisa de um prompt."</string>
+    <string name="vae_encode_needs_a_start_image">"VAE encode precisa de uma Imagem inicial."</string>
+    <string name="basis_krea_2_community_license_4">"Base: Krea 2 Community License §4.2 e a política de uso aceitável da Krea. Texto completo: Configurações → Licenças e avisos."</string>
+    <string name="basis_the_law_and_the_circlestone">"Base: a lei, e a CircleStone Non-Commercial License §4(a)(iv), que proíbe material de abuso sexual infantil. Texto completo: Configurações → Licenças e avisos."</string>
+    <string name="basis_the_law_child_sexual_abuse">"Base: a lei (material de abuso sexual infantil)."</string>
+    <string name="basis_kroma_s_own_age_setting">"Base: a configuração de idade do próprio Metheus, não a licença do modelo: o conteúdo adulto é mostrado quando um adulto o ativa em Configurações."</string>
+    <string name="picture_discarded_minor">"Imagem descartada.\nMotivo: o classificador a avaliou como conteúdo adulto (pontuação %1$.2f) e o prompt se refere a um menor. A política proíbe conteúdo sexual envolvendo menores.\n"</string>
+    <string name="picture_blurred_adult">"Imagem desfocada e não salva.\nMotivo: o classificador a avaliou como conteúdo adulto (pontuação %1$.2f, limite %2$.2f). "</string>
+    <string name="adult_setting_can_turn_off">"O conteúdo adulto em si não é proibido: adultos podem desligar isto em Configurações. "</string>
+    <string name="classifier_can_be_wrong">"O classificador pode errar.\n"</string>
+    <string name="models_not_published">"Os modelos para a NPU deste celular (%1$s) ainda não foram publicados."</string>
+    <string name="anima_size_rule">"Anima: lados em múltiplos de 16, no máximo %1$s tokens (de 16×16 pixels) no total"</string>
+    <string name="encoder">"Codificador de texto: "</string>
+    <string name="download_through_the_hf_mirror">"Baixar pelo hf-mirror.com"</string>
+    <string name="tap_the_arrow_for_options">"Toque em ▾ em um modelo para ver as opções, como o formato dos pesos (FP16, INT8, Q4). Também dá para pular o modelo integrado, baixar só o VAE e os codificadores e trazer ajustes finos em Ajustes → Modo estendido."</string>
+    <string name="waiting_for_the_npu">"A NPU ainda não abriu. Tentando de novo em %1$s s…"</string>
+    <string name="opt_auto_save">"Salvar na galeria automaticamente"</string>
+    <string name="opt_adult">"Conteúdo adulto"</string>
+    <string name="opt_extended">"Modo estendido"</string>
+    <string name="opt_diag">"Log de diagnóstico"</string>
+    <string name="opt_temps">"Mostrar temperaturas"</string>
+    <string name="opt_stop_block">"Parar após o bloco atual (o passo é perdido)"</string>
+    <string name="opt_node_graph">"Grafo de nós"</string>
+    <string name="mode_in">"Inpaint"</string>
+    <string name="mode_out">"Outpaint"</string>
+    <string name="change_title">"Mudança"</string>
+    <string name="opt_lock_ratio">"Manter a proporção"</string>
+    <string name="use_these_settings">"Usar estes ajustes"</string>
+    <string name="close">"Fechar"</string>
+    <string name="pause_the_song">"Pausar"</string>
+    <string name="share_song">"Compartilhar a música"</string>
+    <string name="past_songs">"Músicas anteriores"</string>
+    <string name="use_song_inputs">"Usar letra, estilo e semente"</string>
+    <string name="song_no_inputs">"Nenhuma letra ou estilo foi salvo com esta música."</string>
+    <string name="song_inputs_loaded">"Letra, estilo e semente preenchidos."</string>
+    <string name="smp_er_sde">"Estocástico; padrão do Anima"</string>
+    <string name="smp_stochastic">"Estocástico"</string>
+    <string name="smp_euler">"Simples e estável"</string>
+    <string name="smp_euler_a">"Adiciona ruído novo a cada passo"</string>
+    <string name="smp_dpmpp_2m">"Usa também o passo anterior"</string>
+    <string name="smp_dpmpp_2m_sde">"DPM++ 2M com ruído novo"</string>
+    <string name="smp_res_multistep">"Segunda ordem, uma passagem por passo"</string>
+    <string name="smp_uni_pc">"Preditor-corretor, bom com poucos passos"</string>
+    <string name="opt_diag_hint">"Se as imagens saírem com defeito: ative, gere uma e envie o log. Fica mais lento enquanto ativado."</string>
+    <string name="when_something_is_wrong">"Se algo der errado"</string>
+    <string name="song_title_hint">"Título (vazio: criado a partir da letra)"</string>
+    <string name="edit_title">"Renomear"</string>
+    <string name="album_art">"Capa"</string>
+    <string name="art_choose">"Escolher uma imagem"</string>
+    <string name="art_remove">"Remover a capa"</string>
+    <string name="no_information_for_this_picture" formatted="false">"Sem informações desta imagem"</string>
+    <string name="info_d_steps" formatted="false">"%d passos"</string>
+    <string name="info_seed_d" formatted="false">"Semente %d"</string>
+    <string name="info_made_in_s" formatted="false">"Feita em %s"</string>
+    <string name="info_battery" formatted="false">"Bateria %.1f → %.1f°C (%+.1f), média %.1f°C"</string>
+    <string name="translation_only_from">"A tradução só funciona do coreano, japonês, chinês e russo para o inglês. Em outros idiomas, escreva o prompt em inglês."</string>
+    <string name="opt_light">"Modo claro"</string>
+    <string name="trial_anima_first">"Suporte experimental neste chip. Teste o Anima primeiro: se o Anima falhar aqui, os outros modelos também não vão funcionar."</string>
+    <string name="info_finetune_s" formatted="false">"Modelo ajustado: %s"</string>
+</resources>

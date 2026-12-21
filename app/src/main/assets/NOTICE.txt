@@ -1,0 +1,44 @@
+MODEL: Anima Turbo
+The files are a modified version of Anima Turbo by CircleStone Labs LLC: the weights are stored in fp16 and compiled on the phone for its
+NPU. The residual stream is scaled internally to stay within fp16. Not an official CircleStone product.
+
+The CircleStone Model is licensed by CircleStone Labs LLC under the CircleStone Non-Commercial License. Copyright CircleStone Labs LLC.
+IN NO EVENT SHALL CIRCLESTONE LABS LLC BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH USE OF THIS MODEL.
+
+By using the model you agree to that license: non-commercial use only. Any rights to use the model are granted to you directly by
+CircleStone Labs LLC under that license (full text below). Anima is a Derivative Model of NVIDIA
+Cosmos-Predict2-2B-Text2Image and is subject to the NVIDIA Open Model License Agreement insofar as it applies to
+Derivative Models (https://www.nvidia.com/en-us/agreements/enterprise-software/nvidia-open-model-license/).
+Built on NVIDIA Cosmos.
+Licensed by NVIDIA Corporation under the NVIDIA Open Model License. (The agreement's text is in NVIDIA_LICENSE.txt, shown
+in the license screen; Kroma modified the model as described above.)
+Text encoder: Qwen3-0.6B by Alibaba Cloud, Apache License 2.0.
+
+MODEL: FLUX.2 [klein] 4B
+The files are a modified version of FLUX.2 [klein] 4B by Black Forest Labs, Apache License 2.0: the weights are stored in fp16 and
+compiled on the phone for its NPU. Not an official Black Forest Labs product.
+Text encoder: Qwen3-4B by Alibaba Cloud, Apache License 2.0. VAE: FLUX.2 autoencoder by Black Forest Labs, Apache License 2.0.
+
+TRANSLATION AND TAG MATCHING (optional pack)
+Built with PLaMo. Translation: PLaMo 3 Translate 0.8B by Preferred Networks, Inc. (pfnet/plamo-3-translate-0.8b-GGUF, Q4_K_M), licensed under
+the PLaMo Community License Agreement (full text below). Translations it makes are marked as PLaMo's in the app. Run through llama.cpp,
+Copyright (c) 2023-2026 The ggml authors, MIT License.
+Tag matching: EmbeddingGemma 2 by Google (onnx-community/embeddinggemma-2-ONNX, int8), Apache License 2.0; use it according to the Gemma
+Prohibited Use Policy (https://ai.google.dev/gemma/prohibited_use_policy).
+The tag list and Danbooru's tag aliases: deepghs/danbooru_wikis_full (from danbooru.donmai.us), MIT License.
+
+ANIMA'S VAE
+VAE: Qwen-Image VAE by Alibaba Cloud, Apache License 2.0.
+
+UPSCALER
+Real-ESRGAN (realesr-general-x4v3). Copyright (c) 2021, Xintao Wang. BSD 3-Clause License.
+Redistribution and use in source and binary forms, with or without modification, are permitted provided that
+the conditions of the BSD 3-Clause License are met (https://github.com/xinntao/Real-ESRGAN/blob/master/LICENSE).
+
+CONTENT CLASSIFIER
+Falconsai/nsfw_image_detection, Apache License 2.0. Changed by Kroma: exported to ONNX and its weights quantized to 8 bits (about a quarter of the size).
+
+RUNTIME
+ONNX Runtime, Copyright (c) Microsoft Corporation, MIT License. llama.cpp and ggml, MIT License. The licenses and copyright notices of
+these and of the other third-party software are in THIRD_PARTY.txt, ONNX Runtime's own notices in ONNXRUNTIME_NOTICES.txt (both shown in the license screen).
+

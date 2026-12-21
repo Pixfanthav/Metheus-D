@@ -1,0 +1,18 @@
+.gradle/
+build/
+app/build/
+local.properties
+app/src/main/jniLibs/
+*.apk
+*.log
+app/src/debug/
+
+__pycache__/
+
+# the release key and its passwords
+keystore.properties
+*.jks
+*.keystore
+
+# the engine is built from app/src/d/cpp (build_kdengine.ps1)
+app/src/d/jniLibs/
