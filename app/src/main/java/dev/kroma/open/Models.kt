@@ -27,7 +27,8 @@ import kotlin.concurrent.thread
  * matches, so an interrupted or corrupted download can never be loaded.
  */
 class Models(private val ctx: Context) {
-    val root: File = ctx.getExternalFilesDir(null)!!
+    val root: File = filesRoot(ctx)
+    val bundle get() = File(root, "krea_bundle")
     private val prefs = ctx.getSharedPreferences("kroma", Context.MODE_PRIVATE).also { LoraBrowse.hfMirror = it.getBoolean("hf_mirror", false) }
 
     /** Where the models come from: the repository of this phone's NPU generation ([SERVERS]). There is nothing to type in. */
@@ -68,6 +69,8 @@ class Models(private val ctx: Context) {
         Pack(o.getString("id"), tr(o.getString("name"), o.optString("name_ko", o.getString("name"))), o.optString("kind") == "model", groups(o.getJSONArray("groups"))) } }.sortedBy { if (it.id == "yue") 1 else 0 } } ?: emptyList())  // the song model after the image models
         // a cut-down v73 (Chip.SMALL73): Anima and the options that run on the CPU, no other model and no upscaler (laid out for 8 MB)
         .filter { p -> Chip.detect()?.animaOnly != true || p.id == "anima" || (!p.isModel && p.id != "upscale") }
+        // Z-Image: checked on 8 Gen 2 and 8 Elite Gen 5 only
+        .filter { p -> p.id != "zimage" || ZImageGen.chipOk(Chip.detect()) }
         // Dimensity: Anima and Klein 4B (the engine runs these two), plus CPU options
         .filter { p -> Chip.detect()?.arch != "mdla" || p.id == "anima" || p.id == "klein" || (!p.isModel && p.id != "upscale") }
         // 8s Gen 4 and 8s Gen 3 run on the int8-only path: SDXL stopped the DSP there (forced test on 8 Gen 2), the upscaler and
@@ -90,8 +93,27 @@ class Models(private val ctx: Context) {
     fun allFilesOf(id: String, chip: Chip): List<Item> = manifest()?.let { m ->
         val all = set(m, id) + set(m, "$id@${chip.tag}")
         val v = fmt(id).takeIf { it != "f16" }?.let { set(m, "$id~$it") }.orEmpty() + teFmt(id).takeIf { it != "f16" }?.let { set(m, "$id~te8") }.orEmpty()
-        if (v.isEmpty()) all else v.map { it.path }.toSet().let { r -> all.filter { it.path !in r } + v }
+        val withFmt = if (v.isEmpty()) all else v.map { it.path }.toSet().let { r -> all.filter { it.path !in r } + v }
+        // another version of the built-in model (the set "<pack>~v<n>", with "~<fmt>" for its INT8 / Q4 copy): its block files replace these
+        val vt = ver(id).takeIf { it != versions(id).first() }?.let { "v" + it.replace(".", "") }
+        // the version's own fp16 engine files, with its INT8 / Q4 block files over them when that format is chosen
+        // (a format the version has no set for, e.g. Q4: the version is left out, so no fp16 blocks sit under Q4's format.txt)
+        val vv = vt?.let { t -> val base = set(m, "$id~$t"); val f = fmt(id); val q = if (f == "f16") emptyList() else set(m, "$id~$t~$f")
+            if (f != "f16" && q.isEmpty()) emptyList() else if (q.isEmpty()) base else q.map { it.path }.toSet().let { r -> base.filter { it.path !in r } + q } }.orEmpty()
+        (if (vv.isEmpty()) withFmt else vv.map { it.path }.toSet().let { r -> withFmt.filter { it.path !in r } + vv }) + (if (editOn(id)) set(m, "$id~edit") else emptyList())
     } ?: emptyList()
+
+    /** The versions of a pack's built-in model: its own first (Anima: Turbo 1.1), then each "<pack>~v<n>" set of the manifest (v10 = 1.0, v12 = 1.2) */
+    fun versions(id: String): List<String> = listOf(if (id == "anima") "1.1" else "") + (manifest()?.getJSONObject("sets")?.keys()?.asSequence()
+        ?.mapNotNull { Regex("^" + Regex.escape(id) + "~v(\\d)(\\d+)$").find(it)?.let { r -> r.groupValues[1] + "." + r.groupValues[2] } }?.toList()?.sorted() ?: emptyList())
+    fun ver(id: String): String = prefs.getString("ver_$id", null)?.takeIf { it in versions(id) } ?: versions(id).first()
+    fun setVer(id: String, v: String) { prefs.edit().putString("ver_$id", v).apply() }
+
+    /** A model's optional edit files (the manifest set "<pack>~edit": Krea 2's vision tower), ticked in its breakdown; off by default */
+    fun hasEdit(id: String) = manifest()?.getJSONObject("sets")?.has("$id~edit") == true
+    fun editOn(id: String) = prefs.getBoolean("edit_$id", false) && hasEdit(id)
+    fun setEdit(id: String, on: Boolean) { prefs.edit().putBoolean("edit_$id", on).apply() }
+    fun editFiles(id: String): List<Item> = manifest()?.let { set(it, "$id~edit") } ?: emptyList()
 
     /** The weight formats a model pack comes in: "f16" (as made, the default) and the sets "<pack>~i8" / "<pack>~q4" of the manifest,
      *  each replacing the image model's block files (and adding format.txt, which the engine reads: none = fp16). INT8 took Q8's place
@@ -123,6 +145,13 @@ class Models(private val ctx: Context) {
      *  files and format.txt), so the new ones come down and no fp16 run reads a format.txt left from INT8 / Q8 / Q4. */
     fun applyFormats(ids: Set<String>) {
         val m = manifest() ?: return
+        // a version changed: the built-in model's block files go (they share their paths between versions), the chosen one comes down
+        for (id in ids) {
+            val have = prefs.getString("ver_have_$id", versions(id).first())!!; val want = ver(id)
+            if (have == want) continue
+            allFilesOf(id, Chip.detect() ?: continue).filter { isBase(it) }.forEach { File(root, it.path).delete(); File(root, it.path + ".part").delete() }
+            prefs.edit().putString("ver_have_$id", want).apply(); Logs.add("model version $id: $have -> $want")
+        }
         for (id in ids) {
             val have = prefs.getString("fmt_have_$id", "f16")!!; val want = fmt(id)
             if (have == want) continue
@@ -255,6 +284,14 @@ class Models(private val ctx: Context) {
 
     companion object {
         private const val DOWNLOADS = 4
+        /** the app's folder on shared storage. getExternalFilesDir can give null for a moment (storage not mounted yet, e.g. right after
+         *  the system killed the app and it starts again): ask again for up to a second, then use the folder by its fixed path if it is there. */
+        fun filesRoot(ctx: Context): File {
+            repeat(10) { ctx.getExternalFilesDir(null)?.let { return it }; Thread.sleep(100) }
+            val d = File(android.os.Environment.getExternalStorageDirectory(), "Android/data/${ctx.packageName}/files")
+            if (d.isDirectory) { android.util.Log.w("Kroma", "external files dir: null, using $d"); return d }
+            throw IllegalStateException(ctx.getString(R.string.storage_unavailable))
+        }
         /** where manifest.json is, per NPU generation (Chip.tag): the engine's files are the same for every chip, so one shared repository
          *  (Kroma-Shared, VAE, filter, tokenizers, translation) whose manifest points at each model's own repository. 8 Gen 1 is not supported. */
         private const val HUB = "https://huggingface.co/Pixfanthav/Kroma-Shared/resolve/main"

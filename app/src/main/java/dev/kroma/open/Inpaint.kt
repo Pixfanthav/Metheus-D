@@ -48,7 +48,7 @@ object Img2Img {
             for (i in 0 until W * H) { val x = i % W - ox; val y = i / W - oy; if (x !in 0 until sw || y !in 0 until sh) px[i] = bp[i] }
         }
         val framed = Bitmap.createBitmap(px, W, H, Bitmap.Config.ARGB_8888)
-        val z = Wan21Vae.encode(root, framed, W, H); framed.recycle()
+        val z = KreaGen.encode(root, framed, W, H); framed.recycle()
         val LW = W / 8; val LH = H / 8
         val pad = FloatArray(LW * LH); val paint = FloatArray(LW * LH)
         if (fit && (sw < W || sh < H)) {
@@ -97,30 +97,75 @@ class MaskView(ctx: Context, private val pic: Bitmap, val mask: Bitmap) : View(c
         tinted.setPixels(px, 0, mask.width, 0, 0, mask.width, mask.height)
     }
     fun clear() { Canvas(mask).drawColor(Color.BLACK); redrawTint(); invalidate() }
+    /** point-select mode: a tap (not a stroke) gives its picture pixel here instead of painting */
+    var onTap: ((Int, Int) -> Unit)? = null
+    private var downX = 0f; private var downY = 0f
+    /** a selection (picture-sized, true = in) added to the mask, or taken out of it with the eraser */
+    fun apply(sel: BooleanArray) {
+        val w = mask.width; val h = mask.height; val px = IntArray(w * h); mask.getPixels(px, 0, w, 0, 0, w, h)
+        for (i in px.indices) if (sel[i]) px[i] = if (erase) Color.BLACK else Color.WHITE
+        mask.setPixels(px, 0, w, 0, 0, w, h); redrawTint(); invalidate()
+    }
 
     override fun onMeasure(w: Int, h: Int) {
         val width = MeasureSpec.getSize(w)
         setMeasuredDimension(width, minOf((width.toFloat() * pic.height / pic.width).toInt(), (resources.displayMetrics.heightPixels * 0.6f).toInt()))
     }
+    // two fingers zoom (up to 6x) and move the picture; one finger paints (or taps, in point-select mode). Once a second finger
+    // comes, nothing more is painted until every finger is lifted, so a pinch leaves no stray line
+    private var zoom = 1f; private var panX = 0f; private var panY = 0f
+    private var multi = false; private var painted = false
+    private var pDist = 0f; private var pMx = 0f; private var pMy = 0f
     override fun onDraw(c: Canvas) {
         val k = minOf(width.toFloat() / pic.width, height.toFloat() / pic.height)
         val w = pic.width * k; val h = pic.height * k
         shown.set((width - w) / 2, (height - h) / 2, (width + w) / 2, (height + h) / 2)
-        c.drawBitmap(pic, null, shown, null); c.drawBitmap(tinted, null, shown, null)
+        c.save(); c.clipRect(0f, 0f, width.toFloat(), height.toFloat()); c.translate(panX, panY); c.scale(zoom, zoom)
+        c.drawBitmap(pic, null, shown, null); c.drawBitmap(tinted, null, shown, null); c.restore()
+    }
+    /** keeps the zoomed picture over the view (no empty side dragged in) */
+    private fun clampPan() {
+        if (zoom <= 1.001f) { zoom = 1f; panX = 0f; panY = 0f; return }
+        panX = panX.coerceIn(width * (1 - zoom), 0f); panY = panY.coerceIn(height * (1 - zoom), 0f)
     }
     @SuppressLint("ClickableViewAccessibility")
     override fun onTouchEvent(e: MotionEvent): Boolean {
         parent?.requestDisallowInterceptTouchEvent(true)
+        if (e.pointerCount >= 2) {
+            val x0 = e.getX(0); val y0 = e.getY(0); val x1 = e.getX(1); val y1 = e.getY(1)
+            val dist = Math.hypot((x1 - x0).toDouble(), (y1 - y0).toDouble()).toFloat(); val mx = (x0 + x1) / 2; val my = (y0 + y1) / 2
+            if (!multi || e.actionMasked == MotionEvent.ACTION_POINTER_DOWN || e.actionMasked == MotionEvent.ACTION_POINTER_UP) { multi = true; pDist = dist; pMx = mx; pMy = my; return true }
+            if (e.actionMasked == MotionEvent.ACTION_MOVE && pDist > 0f) {
+                val nz = (zoom * dist / pDist).coerceIn(1f, 6f)
+                // the point under the fingers' middle stays under it while zooming, and follows the fingers when they move
+                val cx = (pMx - panX) / zoom; val cy = (pMy - panY) / zoom
+                zoom = nz; panX = mx - cx * zoom; panY = my - cy * zoom; clampPan()
+                pDist = dist; pMx = mx; pMy = my; invalidate()
+            }
+            return true
+        }
+        if (e.actionMasked == MotionEvent.ACTION_DOWN) { multi = false; painted = false }
+        if (multi) return true
         val k = mask.width / shown.width()
-        val x = (e.x - shown.left) * k; val y = (e.y - shown.top) * k
+        val x = ((e.x - panX) / zoom - shown.left) * k; val y = ((e.y - panY) / zoom - shown.top) * k
+        onTap?.let { tap ->
+            when (e.actionMasked) {
+                MotionEvent.ACTION_DOWN -> { downX = e.x; downY = e.y }
+                MotionEvent.ACTION_UP -> if (Math.hypot((e.x - downX).toDouble(), (e.y - downY).toDouble()) < 24 * resources.displayMetrics.density
+                    && x >= 0 && y >= 0 && x < mask.width && y < mask.height) tap(x.toInt(), y.toInt())
+            }
+            return true
+        }
+        // painting starts on the first move (or a lift without one, a dot), so the first finger of a pinch paints nothing
         when (e.actionMasked) {
-            MotionEvent.ACTION_DOWN -> { lx = x; ly = y; stroke(x, y, x, y) }
-            MotionEvent.ACTION_MOVE -> { stroke(lx, ly, x, y); lx = x; ly = y }
+            MotionEvent.ACTION_DOWN -> { lx = x; ly = y }
+            MotionEvent.ACTION_MOVE -> { stroke(lx, ly, x, y); lx = x; ly = y; painted = true }
+            MotionEvent.ACTION_UP -> if (!painted) stroke(x, y, x, y)
         }
         return true
     }
     private fun stroke(x0: Float, y0: Float, x1: Float, y1: Float) {
-        pen.strokeWidth = brush; pen.color = if (erase) Color.BLACK else Color.WHITE
+        pen.strokeWidth = brush / zoom; pen.color = if (erase) Color.BLACK else Color.WHITE
         Canvas(mask).drawLine(x0, y0, x1, y1, pen)
         pen.color = if (erase) Color.TRANSPARENT else Color.argb(140, 255, 60, 60)
         pen.xfermode = PorterDuffXfermode(if (erase) PorterDuff.Mode.CLEAR else PorterDuff.Mode.SRC)

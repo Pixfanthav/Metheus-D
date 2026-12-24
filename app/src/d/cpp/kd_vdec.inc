@@ -461,7 +461,7 @@ static int kd_vdec_impl(const char *dir, const float *z, int H, int W, int qw, u
     return 0;
 }
 
-#ifndef KD_HOST_TEST
+#if !defined(KD_HOST_TEST) && !defined(KD_VDEC_HAS_MDLA)
 JNIEXPORT jint JNICALL Java_dev_kroma_open_DEngine_nVdec(
     JNIEnv *env, jclass cls, jstring jdir, jfloatArray jz, jint H, jint W, jint qw, jintArray jpx
 ) {
@@ -475,6 +475,6 @@ JNIEXPORT jint JNICALL Java_dev_kroma_open_DEngine_nVdec(
     (*env)->ReleaseStringUTFChars(env, jdir, dir);
     return r;
 }
-#endif /* KD_HOST_TEST */
+#endif /* !KD_HOST_TEST && !KD_VDEC_HAS_MDLA */
 
 #endif /* KD_VDEC_INC */

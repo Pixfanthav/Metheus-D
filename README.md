@@ -4,7 +4,7 @@ The source code of Metheus-D, the Dimensity edition of [Metheus](https://github.
 
 As far as we know, as of December 2026, Metheus-D is the first open-source app that generates 1024×1024 images on a Dimensity NPU without root ([comparison](https://github.com/Pixfanthav/Metheus/blob/main/docs/RELATED-WORK-D.md)).
 
-The supported chips, the speed, the download and the place to report a problem are on the [Metheus-D page](https://github.com/Pixfanthav/Metheus/blob/main/README-D.md) in the Metheus repository.
+The supported chips, the download and the place to report a problem are on the [Metheus-D page](https://github.com/Pixfanthav/Metheus/blob/main/README-D.md) in the Metheus repository.
 
 ## Build
 

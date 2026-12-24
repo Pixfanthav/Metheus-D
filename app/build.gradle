@@ -8,11 +8,11 @@ android {
     compileSdk 35
 
     defaultConfig {
-        applicationId "dev.kroma"          // + the NPU edition's suffix: dev.kroma.e, dev.kroma.d
+        applicationId "dev.kroma"          // + ".d"
         minSdk 31          // Build.SOC_MODEL (chip detection); every supported phone shipped with 13+
         targetSdk 35
-        versionCode 11
-        versionName "0.1.1"
+        versionCode 21
+        versionName "0.2.0"
         ndk { abiFilters 'arm64-v8a' }
     }
     // the release key: keystore.properties beside settings.gradle (storeFile, storePassword, keyAlias, keyPassword), never in the
@@ -31,18 +31,20 @@ android {
         // keep the models (a different key means uninstalling, and that deletes them). Elsewhere it keeps the debug key.
         debug {
             if (ksFile.exists()) signingConfig signingConfigs.release
+            // -Pside: a test build that installs beside another Kroma (a phone whose Kroma has a different key)
+            if (project.hasProperty('side')) applicationIdSuffix '.ntest'
         }
         release {
             if (ksFile.exists()) signingConfig signingConfigs.release
         }
     }
 
-    // "d": the Dimensity build (dev.kroma.d, its name, icon and engine in src/d).
-    // And two editions of it. "github" is the one in Releases. "store" is for an app store: it has no setting that
+    // Two editions of the same app. "github" is the one in Releases. "store" is for an app store: it has no setting that
     // shows pictures the content filter flagged, and no "close other apps" (so no permission to end other apps' processes).
     buildFeatures { buildConfig true }
     flavorDimensions "npu", "edition"
     productFlavors {
+        // the Dimensity build: its name, icon and engine in src/d
         d {
             dimension "npu"
             applicationIdSuffix ".d"

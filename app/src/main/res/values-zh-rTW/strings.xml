@@ -10,13 +10,13 @@
     <string name="terms_english_only">"以下條款僅以英文顯示。"</string>
     <string name="read_the_full_license_and">"查看完整的授權與聲明"</string>
     <string name="this_app">"本 App"</string>
-    <string name="kroma_is_free_software_under">"Metheus-D 是依 GNU 通用公共授權條款第 3 版發布的自由軟體。"</string>
+    <string name="kroma_is_free_software_under">"Metheus 是依 GNU 通用公共授權條款第 3 版發布的自由軟體。"</string>
     <string name="models_and_components">"模型與元件"</string>
     <string name="krea_2_model_license">"Krea 2 模型授權"</string>
     <string name="krea_ai_s_license_for">"Krea.ai 為 Krea 2 模型訂定的授權。它適用於模型，而不是本 App 的原始碼。"</string>
     <string name="anima_model_license">"Anima 模型授權"</string>
     <string name="circlestone_labs_license_for_the">"CircleStone Labs 為 Anima 模型訂定的授權。它適用於模型，而不是本 App 的原始碼。"</string>
-    <string name="this_phone_s_chip_is">"不支援這支手機的晶片（%1$s）。Metheus 可在搭載 Hexagon v73、v75、v79 或 v81 NPU 的 Snapdragon 上執行：8 Gen 2、8s Gen 3、7+ Gen 3（v73），8 Gen 3（v75），8 Elite（v79），8 Elite Gen 5、8 Gen 5（v81）。引擎針對每一代 NPU 分別建置。"</string>
+    <string name="this_phone_s_chip_is">"此版本不支援這支手機的晶片（%1$s）。Snapdragon 手機請使用 Metheus App。"</string>
     <string name="send_the_log">"傳送記錄檔"</string>
     <string name="download_on_wi_fi_only">"僅在 Wi-Fi 下下載"</string>
     <string name="free_storage">"可用空間 %1$s"</string>
@@ -42,8 +42,10 @@
     <string name="frees_they_can_be_downloaded">"將釋出 %1$s 空間。之後可以重新下載。"</string>
     <string name="remove">"移除"</string>
     <string name="pause">"暫停"</string>
+    <string name="resume_download">"繼續"</string>
+    <string name="download_paused">"下載已暫停。點繼續會從停下的地方接著下載。"</string>
+    <string name="download_canceled">"下載已取消。"</string>
     <string name="not_enough_storage_to_download">"儲存空間不足：需下載 %1$s，可用 %2$s。"</string>
-    <string name="about_min_left">" · 約剩 %1$s 分鐘"</string>
     <string name="models_are_ready">"模型已就緒"</string>
     <string name="paused_press_again_to_resume">"已暫停。再按一次會從中斷處繼續下載。"</string>
     <string name="models">"模型管理"</string>
@@ -65,12 +67,10 @@
     <string name="upscale_2">"×2 放大"</string>
     <string name="settings">"設定"</string>
     <string name="aspect_ratio">"長寬比"</string>
-    <string name="m_s">"%1$s分%2$s秒"</string>
-    <string name="s">"%1$s秒"</string>
     <string name="stop">"停止"</string>
     <string name="battery_at_stopped_charge_the">"電量 %1$s%%，已停止產生。請充電後重新開始。"</string>
     <string name="picture">"第 %1$s/%2$s 張 · "</string>
-    <string name="step_about_left">"步驟 %1$s/%2$s · %3$s%% · 約剩 %4$s"</string>
+    <string name="step_about_left">"步驟 %1$s/%2$s · %3$s%% · %4$s"</string>
     <string name="stopped_nothing_saved_under_half">"已停止。未儲存：完成的步數不到一半。"</string>
     <string name="decoding">"正在解碼…"</string>
     <string name="done_in_seed">"完成，耗時 %1$s · 種子 %2$s"</string>
@@ -101,7 +101,7 @@
     <string name="ratio_not_available">"%1$s 不支援此長寬比。"</string>
     <string name="save">"儲存"</string>
     <string name="save_n">"全部儲存（%1$s）"</string>
-    <string name="saved_to_gallery">"已將 %1$s 張圖片儲存到 Pictures/Metheus。"</string>
+    <string name="saved_to_gallery">"已將 %1$s 張圖片儲存到 Pictures/%2$s。"</string>
     <string name="not_saved_yet">"尚未儲存，按「儲存」即可保留。"</string>
     <string name="picture_s_ready">"%1$s 張圖片已完成"</string>
     <string name="uninstall_deletes_models">"模型儲存在 App 內部，解除安裝 Metheus 時模型也會一併刪除。"</string>
@@ -205,7 +205,7 @@
     <string name="large">"大"</string>
     <string name="eraser">"橡皮擦"</string>
     <string name="paint">"塗抹"</string>
-    <string name="paint_over_what_to_redraw">"塗抹要重畫的地方。"</string>
+    <string name="paint_over_what_to_redraw">"塗抹要重畫的地方。雙指可放大。"</string>
     <string name="clear">"清除"</string>
     <string name="no_mask">"不用遮罩"</string>
     <string name="ui_preview_this_phone_cannot_run">"UI 預覽：這支手機無法執行模型，因此不會產生圖片。"</string>
@@ -219,9 +219,8 @@
     <string name="decoding_the_audio">"正在解碼音訊"</string>
     <string name="yue_song_so_far">"已生成 %s"</string>
     <string name="yue_elapsed">"已用 %s"</string>
-    <string name="yue_left">"約剩 %s"</string>
     <string name="yue_tokens">"%,d 詞元"</string>
-    <string name="done_s_seed_d_saved_to_2" formatted="false">"完成 %s · 種子 %d · 已儲存到 Music/Metheus"</string>
+    <string name="done_s_seed_d_saved_to_2" formatted="false">"完成 %s · 種子 %d · 已儲存到 Music/%s"</string>
     <string name="translated_by_plamo_s" formatted="false">"PLaMo 翻譯：%s"</string>
     <string name="saved">"已儲存"</string>
     <string name="fit_to_screen">"符合螢幕"</string>
@@ -274,7 +273,7 @@
     <string name="could_not_get_it_ready_s" formatted="false">"無法完成：%s"</string>
     <string name="downloading_s_d_d_mb" formatted="false">"正在下載 %s：%d / %d MB"</string>
     <string name="bring_in_a_model">"匯入模型"</string>
-    <string name="an_anima_krea_2_moss_image">"在手機上把 Anima、Krea 2、MOSS-Image 或 FLUX.2 Klein 的 .safetensors 微調模型轉換為引擎格式。轉換後的模型約佔檔案大小的空間（Q8 一半，Q4 四分之一）；線上下載的在轉換結束前還會保留下載檔，期間約需兩倍。文字編碼器和 VAE 仍用內建的。非 Turbo 模型需要更多步數（通常 20–30）和相應的取樣器設定。"</string>
+    <string name="an_anima_krea_2_moss_image">"在手機上把 Anima 或 FLUX.2 Klein 4B 的 .safetensors 微調模型轉換為引擎格式。轉換後的模型約佔檔案大小的空間（Q8 一半，Q4 四分之一）；線上下載的在轉換結束前還會保留下載檔，期間約需兩倍。文字編碼器和 VAE 仍用內建的。非 Turbo 模型需要更多步數（通常 20–30）和相應的取樣器設定。"</string>
     <string name="import_a_model_file">"匯入模型檔案"</string>
     <string name="find_a_model_online">"線上尋找模型"</string>
     <string name="as_they_run_nothing_written">"執行時套用（不另外產生檔案）"</string>
@@ -286,7 +285,7 @@
     <string name="none_of_its_files_is_in" formatted="false">"其檔案格式都尚不支援：%s"</string>
     <string name="fp16_as_made">"fp16（原始品質）"</string>
     <string name="q8_half_the_size">"Q8（一半大小）"</string>
-    <string name="int8_half_the_size_faster">"INT8（容量減半，NPU 上更快）"</string>
+    <string name="int8_half_the_size_faster">"INT8（容量減半）"</string>
     <string name="int8_copy_of_a_downloaded_model">"為已下載的模型製作 INT8 副本"</string>
     <string name="no_downloaded_fp16_model_to_convert">"沒有可製作 INT8 副本的 fp16 模型（Anima、Krea 2、MOSS-Image 或 FLUX.2 Klein）。"</string>
     <string name="q4_a_quarter_lower_quality">"Q4（四分之一，品質較低）"</string>
@@ -302,7 +301,7 @@
     <string name="s_the_fine_tunes_need_its" formatted="false">"%s：微調模型需要其文字編碼器和 VAE。請在 設定 → 模型管理 中下載 %s（取消「包含內建模型」即只下載編碼器和 VAE）。"</string>
     <string name="no_model_to_draw_with_bring">"沒有可用來繪圖的模型：請匯入微調模型（擴充模式 → 模型旁的齒輪），或重新下載內建模型。"</string>
     <string name="delete_an_imported_model">"刪除匯入的模型"</string>
-    <string name="pick_what_to_save_save_button">"挑選後儲存（儲存按鈕）"</string>
+    <string name="pick_what_to_save_save_button">"保存在應用程式內，挑選後儲存（儲存按鈕，長按可選擇位置）"</string>
     <string name="save_every_picture_automatically">"自動儲存所有圖片"</string>
     <string name="saving_pictures">"圖片儲存方式"</string>
     <string name="you_can_change_this_in_settings">"之後可在設定中變更。"</string>
@@ -324,7 +323,7 @@
     <string name="read_from_a_picture">"從圖片讀取"</string>
     <string name="save_the_current_one">"儲存目前設定"</string>
     <string name="negative_prompt_used_when_cfg_1">"反向提示詞（在擴充設定中 CFG 大於 1 時生效）"</string>
-    <string name="this_model_samples_in_its_own">"此模型使用自身固定的取樣方式（YuE2 為歌曲模型本身的方式）。取樣器設定適用於其他模型。"</string>
+    <string name="this_model_samples_in_its_own">"此模型使用自身固定的取樣方式。取樣器設定適用於其他模型。"</string>
     <string name="these_apply_to_moss_image_turbo">"適用於 MOSS-Image。「Turbo 8 steps」和「Turbo 4 steps」是 HaDeS 加速版（加在模型上的 LoRA，Euler、shift 5、CFG 1 固定；8 步較乾淨，4 步約快一倍）。其他選項按原始釋出的模型（SFT 或其微調）執行：通常 CFG 3、shift 5、20–50 步。CFG 大於 1 時每步計算兩次模型。"</string>
     <string name="these_apply_to_krea_2_the">"適用於 Krea 2。排程器中的「Krea Turbo」是蒸餾 Turbo 模型時使用的排程。Krea 2 Turbo 依此排程、Euler、CFG 1 蒸餾；其他選項用於非 Turbo 的 Krea 2（raw）或試驗。CFG 大於 1 時每步計算兩次。"</string>
     <string name="these_apply_to_anima_a_turbo">"適用於 Anima。Turbo 模型依預設值（ER-SDE、simple）蒸餾，變更通常會變差；其他選項用於非 Turbo 的微調模型。"</string>
@@ -362,6 +361,25 @@
     <string name="tap_the_arrow_for_options">"點按模型旁的 ▾ 可查看權重格式（FP16、INT8、Q4）等選項。也可以不下載內建模型，只下載 VAE 和編碼器，再透過 設定 → 擴充模式 匯入微調模型使用。"</string>
     <string name="waiting_for_the_npu">"NPU 尚未就緒，%1$s 秒後重試…"</string>
     <string name="opt_auto_save">"自動儲存到相簿"</string>
+    <string name="opt_auto_translate">"生成時將提示詞翻譯成英文"</string>
+    <string name="start_mode_edit">"編輯"</string>
+    <string name="include_edit_files" formatted="false">"包含編輯功能（參考圖片，+%s）"</string>
+    <string name="album">"相簿"</string>
+    <string name="model_version">"版本："</string>
+    <string name="yue_steps_title">"聲音擴散步數（越少越快，原始 32）"</string>
+    <string name="album_more">"更多"</string>
+    <string name="album_empty">"還沒有圖片。儲存的圖片會出現在這裡。"</string>
+    <string name="album_all">"全部"</string>
+    <string name="album_favorites">"收藏"</string>
+    <string name="album_model">"模型"</string>
+    <string name="album_delete_n">"刪除 %d 張"</string>
+    <string name="album_share_n">"分享 %d 張"</string>
+    <string name="album_category">"分類"</string>
+    <string name="album_note">"已儲存的圖片（相簿和應用程式相簿）。長按可多選。"</string>
+    <string name="cat_none">"未分類"</string>
+    <string name="cat_real">"寫實"</string>
+    <string name="cat_anime">"動漫"</string>
+    <string name="cat_other">"其他"</string>
     <string name="opt_adult">"顯示成人內容"</string>
     <string name="opt_extended">"擴充模式"</string>
     <string name="opt_diag">"診斷記錄"</string>
@@ -404,4 +422,79 @@
     <string name="opt_light">"淺色模式"</string>
     <string name="trial_anima_first">"此晶片為試驗性支援。請先試用 Anima：如果 Anima 無法執行，其他模型也無法執行。"</string>
     <string name="info_finetune_s" formatted="false">"微調模型：%s"</string>
+    <string name="reference_pictures_add_d" formatted="false">"參考圖（編輯）：%d 張 · 點按新增"</string>
+    <string name="up_to_3_references_remove_one">"參考圖最多 3 張：點圖上的 ✕ 可移除"</string>
+    <string name="remove_this_reference">"移除此參考圖"</string>
+    <string name="opt_battery_free">"在背景持續執行（無電池限制）"</string>
+    <string name="battery_free_ask">"部分手機為了省電會停止背景應用程式，導致批次生成或長時間下載中斷。允許 Metheus 不受電池限制執行嗎？"</string>
+    <string name="edit_whole">"完整結果"</string>
+    <string name="edit_changed_only">"只合成變動部分"</string>
+    <string name="point_select">"點選"</string>
+    <string name="point_select_reading">"正在讀取圖片…"</string>
+    <string name="point_select_hint">"點一下物體即可加入遮罩。切換到橡皮擦後點一下則移除。"</string>
+    <string name="crop_free">"自由"</string>
+    <string name="crop_output">"輸出 %1$s×%2$s"</string>
+    <string name="crop_hint">"拖曳框內可移動，拖曳角或邊可調整大小。"</string>
+    <string name="crop_this">"裁切"</string>
+    <string name="ext_ask_title">"要開啟擴充模式嗎？"</string>
+    <string name="ext_ask_msg">"開啟擴充模式後可以使用取樣器、排程器、CFG、shift 和負面提示詞，匯入微調模型（含 INT8 副本）和溫度顯示。內建模型是蒸餾模型，部分數值是固定的；微調模型則全部可調。之後可以在設定中更改。"</string>
+    <string name="ext_ask_on">"開啟"</string>
+    <string name="ext_ask_later">"以後再說"</string>
+    <string name="tune_fixed_hint">"此模型的預設值 · 點按開啟擴充模式"</string>
+    <string name="saved_to_file">"已儲存到檔案。"</string>
+    <string name="save_failed">"無法儲存。"</string>
+    <string name="pictures_in_the_app">"保存在應用程式內的圖片"</string>
+    <string name="pictures_saved_elsewhere">"已儲存"</string>
+    <string name="pictures_not_saved">"尚未儲存"</string>
+    <string name="opt_keep_pictures">"在應用程式內保存產生的圖片（關閉：重新啟動後消失）"</string>
+    <string name="keep_newest_pictures">"只保留最近的圖片，舊的會被刪除"</string>
+    <string name="saved_to_app_album">"已將 %1$s 張圖片儲存到應用程式相簿。"</string>
+    <string name="album_delete_private">"從應用程式相簿刪除 %1$d 張圖片？無法復原。"</string>
+    <string name="album_private">"相簿不在手機圖庫中顯示"</string>
+    <string name="album_private_note">"儲存的圖片只留在 Metheus 內，不進入手機相簿。解除安裝 Metheus 會一起刪除，想保留的請用分享匯出。"</string>
+    <string name="album_move_in">"把相簿裡已有的 %1$d 張 Metheus 圖片移到應用程式相簿？從相簿刪除前系統會再確認一次。"</string>
+    <string name="album_move">"移動"</string>
+    <string name="trash_desc">"刪除圖片"</string>
+    <string name="trash_ask_title">"刪除這張圖片？"</string>
+    <string name="trash_saved_stays">"已儲存到相簿或圖庫的副本會保留。"</string>
+    <string name="dont_ask_again">"不再詢問"</string>
+    <string name="picture_deleted">"圖片已刪除"</string>
+    <string name="album_cats_edit">"編輯分類"</string>
+    <string name="album_cats_note">"開啟的分類不在「全部」中顯示（點該分類按鈕仍可查看）。最多 %1$d 個，預設分類也可刪除。"</string>
+    <string name="album_cat_new">"新分類"</string>
+    <string name="album_cat_add">"新增"</string>
+    <string name="album_move_out">"將應用程式相簿中的 %1$d 張圖片移回手機圖庫？"</string>
+    <string name="album_move_back">"移回"</string>
+    <string name="album_keep_in_app">"保留在應用程式中"</string>
+    <string name="album_old_title">"匯入以前的圖片？"</string>
+    <string name="album_old_msg">"本次安裝之前 Metheus 儲存的圖片（圖庫中的 Pictures/%1$s）不會顯示在相簿中：應用程式不要求相片權限，只能看到本次安裝儲存的圖片。在下一個畫面只允許該資料夾，它們就會全部顯示在這裡。應用程式不會查看其他資料夾。"</string>
+    <string name="album_old_load">"匯入"</string>
+    <string name="album_old_skip">"不匯入"</string>
+    <string name="album_old_button">"匯入以前的圖片"</string>
+    <string name="int8_from_low_bit">"INT8 · 約為檔案的兩倍大小，畫質與檔案相同"</string>
+    <string name="album_select_all">"全選"</string>
+    <string name="album_move_in2">"將圖庫中的 %1$d 張 Metheus 圖片移到應用程式相簿？它們會從圖庫刪除（系統會詢問一次，拒絕則不做任何變更）。之後關閉此設定可以移回圖庫。"</string>
+    <string name="album_not_now">"稍後"</string>
+    <string name="trash_saved_goes">"儲存到圖庫或相簿的副本也會一併刪除。"</string>
+    <string name="start_image_add">"+ 加入起始圖片 (img2img)"</string>
+    <string name="start_image_change">"更換起始圖片"</string>
+    <string name="start_image_remove">"移除起始圖片"</string>
+    <string name="reference_add_none">"+ 加入參考圖片 (編輯，最多3張)"</string>
+    <string name="reference_add_more" formatted="false">"+ 加入參考圖片 (%d/3)"</string>
+    <string name="point_by_thing">"MobileSAM (AI)"</string>
+    <string name="point_by_colour">"相近顏色"</string>
+    <string name="point_how_thing">"MobileSAM 依輪廓選取點到的整個物體。"</string>
+    <string name="point_how_colour">"選取與點擊處相連的相近顏色區域。"</string>
+    <string name="point_no_sam">"依相近顏色選取（未下載 MobileSAM）。"</string>
+    <string name="local_api">"本機圖片 API"</string>
+    <string name="local_api_on">"本機圖片 API 已開啟"</string>
+    <string name="opt_local_api">"本機圖片 API（SillyTavern）"</string>
+    <string name="opt_local_api_hint">"其他應用程式透過 http://127.0.0.1:%1$d 請求圖片。SillyTavern：圖像生成，來源選 Stable Diffusion WebUI (AUTOMATIC1111)，填此位址。請求未指定時，使用本畫面的模型、LoRA 與步數生成。"</string>
+    <string name="opt_local_api_lan">"同時允許區域網路內其他裝置"</string>
+    <string name="opt_local_api_port">"連接埠（1024 至 65535，預設 8081）"</string>
+    <string name="local_api_lan_warn">"同一 Wi-Fi 下的任何人都能不需密碼讓這支手機產生圖片。請只在可信任的網路中開啟。"</string>
+    <string name="fixed_prompt">"固定提示詞"</string>
+    <string name="fixed_prompt_hint">"僅對此模型，總是加在提示詞前面"</string>
+    <string name="negative_prompt">"負面提示詞"</string>
+    <string name="storage_unavailable">暫時無法存取手機儲存空間。請關閉應用程式，稍後再開啟。</string>
 </resources>

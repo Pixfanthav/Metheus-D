@@ -45,10 +45,10 @@ import dev.kroma.open.MainActivity.Companion.modelName
 // a pack id is its kind's id or starts with it (older lists had variants such as "krea_…")
 internal fun MainActivity.familyOf(p: Models.Pack) = (ModelKind.of(p.id) ?: ModelKind.entries.firstOrNull { p.id.startsWith(it.id) })?.family ?: p.name
 
-/** the version shown after the family. The packs whose names are only the family name it here
+/** the version shown after the family; empty: the family alone (YuE2 has one). The packs whose names are only the family name it here
  *  (they showed "FLUX.2 Klein 4B · FLUX.2 Klein 4B") */
 internal fun MainActivity.versionOf(p: Models.Pack) = when {
-    p.id.startsWith("klein") -> "Turbo"
+    p.id.startsWith("klein") -> "Turbo"; p.id.startsWith("sdxl") -> "Base"; p.id.startsWith("yue") -> ""; p.id.startsWith("moss") -> "Turbo"; p.id.startsWith("zimage") -> "Turbo"
     else -> p.name.removePrefix(familyOf(p)).trim().ifEmpty { p.name } }
 
 /** a pack on the phone that can draw: its built-in model is here, or a fine-tune brought in for it is */
@@ -78,8 +78,8 @@ internal fun MainActivity.modelPicker(installed: List<Models.Pack>, done: (Int, 
             // a pack kept without its built-in model offers only the fine-tunes brought in for it (in any mode)
             val vs = installed.withIndex().filter { familyOf(it.value) == families[f] }.flatMap { (i, p) ->
                 (if (models.hasBase(p.id)) listOf(Triple(i, "", versionOf(p))) else emptyList()) +
-                Custom.list(models.root, p.id).filter { Advanced.on || !models.hasBase(p.id) || it.i8copy }
-                    .map { Triple(i, it.name, if (it.i8copy) "${versionOf(p)}  ·  INT8" else it.name) } }
+                (if (p.id != "yue") Custom.list(models.root, p.id).filter { Advanced.on || !models.hasBase(p.id) || it.i8copy }
+                    .map { Triple(i, it.name, if (it.i8copy) "${versionOf(p)}  ·  INT8" else it.name) } else emptyList()) }
                 .distinctBy { installed[it.first].id to it.second }
             if (vs.isEmpty()) { status(tr(R.string.no_model_to_draw_with_bring)); return@setAdapter }
             if (vs.size == 1) { done(vs[0].first, vs[0].second); return@setAdapter }

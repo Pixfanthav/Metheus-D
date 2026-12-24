@@ -136,9 +136,45 @@ typedef struct {
     NeuronModel *mdl;
     uint32_t next_id;
     int err;
+    int n_ops;
+    int cap_ops;
+    int32_t *op_codes;
 } MBuilder;
 
-static void mb_init(MBuilder *b, NeuronAPI *api) { b->api = api; b->mdl = NULL; b->next_id = 0; b->err = api->Model_create(&b->mdl); }
+static void mb_init(MBuilder *b, NeuronAPI *api) {
+    memset(b, 0, sizeof(*b));
+    b->api = api;
+    b->err = api->Model_create(&b->mdl);
+}
+static void mb_free_meta(MBuilder *b) {
+    free(b->op_codes);
+    b->op_codes = NULL;
+    b->n_ops = 0;
+    b->cap_ops = 0;
+}
+static const char *kd_nnapi_op_name(int32_t op) {
+    switch (op) {
+        case ANEURALNETWORKS_ADD: return "ADD";
+        case ANEURALNETWORKS_SUB: return "SUB";
+        case ANEURALNETWORKS_MUL: return "MUL";
+        case ANEURALNETWORKS_CONV_2D: return "CONV_2D";
+        case ANEURALNETWORKS_L2_NORMALIZATION: return "L2_NORMALIZATION";
+        case ANEURALNETWORKS_LOGISTIC: return "LOGISTIC";
+        case ANEURALNETWORKS_RESHAPE: return "RESHAPE";
+        case ANEURALNETWORKS_SOFTMAX: return "SOFTMAX";
+        case ANEURALNETWORKS_TANH: return "TANH";
+        case ANEURALNETWORKS_MEAN: return "MEAN";
+        case ANEURALNETWORKS_TRANSPOSE: return "TRANSPOSE";
+        case ANEURALNETWORKS_CONCATENATION: return "CONCATENATION";
+        case ANEURALNETWORKS_RSQRT: return "RSQRT";
+        case ANEURALNETWORKS_SPLIT: return "SPLIT";
+        case ANEURALNETWORKS_QUANTIZE: return "QUANTIZE";
+        case ANEURALNETWORKS_DEQUANTIZE: return "DEQUANTIZE";
+        case ANEURALNETWORKS_RESIZE_NEAREST_NEIGHBOR: return "RESIZE_NEAREST_NEIGHBOR";
+        case ANEURALNETWORKS_BATCH_MATMUL: return "BATCH_MATMUL";
+        default: return "OP_OTHER";
+    }
+}
 static uint32_t mb_t(MBuilder *b, int32_t type, uint32_t nd, const uint32_t *dims) {
     if (b->err) return 0;
     NeuronOperandType t = { type, nd, dims, 0.f, 0 };
@@ -198,6 +234,15 @@ static uint32_t mb_i32_1d(MBuilder *b, const int32_t *vals, uint32_t n) {
 static void mb_op(MBuilder *b, int32_t op, uint32_t ni, const uint32_t *ins, uint32_t no, const uint32_t *outs) {
     if (b->err) return;
     b->err = b->api->Model_addOperation(b->mdl, op, ni, ins, no, outs);
+    if (!b->err) {
+        if (b->n_ops >= b->cap_ops) {
+            int ncap = b->cap_ops ? b->cap_ops * 2 : 128;
+            int32_t *np = (int32_t *)realloc(b->op_codes, (size_t)ncap * sizeof(int32_t));
+            if (np) { b->op_codes = np; b->cap_ops = ncap; }
+        }
+        if (b->n_ops < b->cap_ops) b->op_codes[b->n_ops] = op;
+        b->n_ops++;
+    }
 }
 
 static uint32_t op_bin2(MBuilder *b, int32_t op, uint32_t a, uint32_t c, uint32_t d0, uint32_t d1, uint32_t act) {
@@ -265,6 +310,164 @@ static int kd_read_knob(const char *dir, const char *key, int def_val) {
     return def_val;
 }
 
+/* Query MDLA L1 SRAM size in KB with conservative 2048 KB fallback for unknown chips (existing 9300+..9500 report 7168 KB). */
+static uint32_t kd_query_l1_kb(NeuronAPI *api, const char *dir) {
+    int ov = kd_read_knob(dir, "KD_L1_KB", 0);
+    if (ov >= 512 && ov <= 65536) {
+        LOGI("L1 override via KD_L1_KB=%d KB", ov);
+        return (uint32_t)ov;
+    }
+    uint32_t l1 = 0;
+    if (api && api->getL1MemorySizeKb) api->getL1MemorySizeKb(&l1);
+    if (l1 == 0) {
+        l1 = 2048;
+        LOGI("L1 query unavailable on %s -> conservative fallback %u KB", api ? api->mdla_tag : "?", l1);
+    }
+    return l1;
+}
+
+/* Ask MDLA device whether every operation in `mdl` is supported before compilation; logs exact unsupported op names. */
+static int kd_check_model_supported(
+    NeuronAPI *api, NeuronModel *mdl, const int32_t *op_codes, int n_ops, const char *graph_name
+) {
+    if (!api || !api->mdla || !mdl || n_ops <= 0 || !api->Model_getSupportedOperationsForDevices) return 0;
+    bool *sup = (bool *)calloc((size_t)n_ops, sizeof(bool));
+    if (!sup) return -12;
+    const NeuronDevice *d = api->mdla;
+    int r = api->Model_getSupportedOperationsForDevices(mdl, &d, 1, sup);
+    if (r != 0) {
+        LOGE("MDLA %s getSupportedOps failed on %s rc=%d (n_ops=%d)", graph_name, api->mdla_tag, r, n_ops);
+        free(sup);
+        return r;
+    }
+    int n_unsup = 0;
+    char detail[384] = "";
+    size_t off = 0;
+    for (int i = 0; i < n_ops; i++) {
+        if (!sup[i]) {
+            n_unsup++;
+            if (off + 36 < sizeof(detail)) {
+                int32_t code = op_codes ? op_codes[i] : -1;
+                off += (size_t)snprintf(detail + off, sizeof(detail) - off, "%s#%d:%s(%d)",
+                                        n_unsup > 1 ? "," : "", i, kd_nnapi_op_name(code), code);
+            }
+        }
+    }
+    free(sup);
+    if (n_unsup > 0) {
+        LOGE("MDLA %s unsupported ops on %s: %d/%d [%s]", graph_name, api->mdla_tag, n_unsup, n_ops, detail);
+        return -11;
+    }
+    return 0;
+}
+
+/* Verify that MDLA actually supports FP16 BATCH_MATMUL + ADD on-device (prevents silent CPU execution on non-FP16 chips). */
+static int kd_probe_fp16_mdla(NeuronAPI *api, uint32_t l1_kb) {
+    MBuilder b; mb_init(&b, api);
+    uint32_t tx = mb_f16_2d(&b, 16, 64);
+    uint32_t tw = mb_f16_2d(&b, 64, 64);
+    uint32_t tb = mb_f16_2d(&b, 1, 64);
+    uint32_t f0 = mb_bool(&b, 0), t1 = mb_bool(&b, 1), act = mb_i32(&b, ANEURALNETWORKS_FUSED_NONE);
+    uint32_t ym = op_bmm2(&b, tx, tw, 16, 64, f0, t1);
+    uint32_t yo = op_bin2(&b, ANEURALNETWORKS_ADD, ym, tb, 16, 64, act);
+    uint32_t ins[3] = {tx, tw, tb}, outs[1] = {yo};
+    api->Model_identifyInputsAndOutputs(b.mdl, 3, ins, 1, outs);
+    int r = b.err ? b.err : api->Model_finish(b.mdl);
+    if (r) {
+        LOGE("MDLA FP16 probe: model finish rc=%d on %s", r, api->mdla_tag);
+        if (b.mdl) api->Model_free(b.mdl);
+        mb_free_meta(&b);
+        return 0;
+    }
+    r = kd_check_model_supported(api, b.mdl, b.op_codes, b.n_ops, "fp16_probe");
+    mb_free_meta(&b);
+    if (r != 0) {
+        LOGE("MDLA FP16 NOT supported on %s (ops rejected) -- aborting without CPU fallback", api->mdla_tag);
+        api->Model_free(b.mdl);
+        return 0;
+    }
+    const NeuronDevice *d = api->mdla;
+    NeuronCompilation *cmp = NULL;
+    r = api->Compilation_createForDevices(b.mdl, &d, 1, &cmp);
+    if (!r && api->Compilation_setL1MemorySizeKb) api->Compilation_setL1MemorySizeKb(cmp, l1_kb);
+    if (!r) r = api->Compilation_finish(cmp);
+    if (cmp) api->Compilation_free(cmp);
+    api->Model_free(b.mdl);
+    if (r) {
+        LOGE("MDLA FP16 NOT supported on %s (compile rc=%d, L1=%u KB) -- aborting", api->mdla_tag, r, l1_kb);
+        return 0;
+    }
+    return 1;
+}
+
+/* First-block output sanity guard across 4 spatial quadrants (Q0..Q3):
+ * Always aborts on NaN/Inf, dead zero, or FP16 overflow (> 60000).
+ * Quadrant discontinuity check (rms_ratio / hf_ratio) runs ONLY when check_quads != 0 (step 0 after engine open,
+ * where input is nearly pure noise; later steps on fine-tunes can legitimately have high top/bottom contrast). */
+static int kd_check_first_block_f16(const char *tag, int blk, AhwbMem *m, int row_off, int rows, int cols, int check_quads) {
+    void *p = NULL;
+    if (AHardwareBuffer_lock(m->buf, AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN, -1, NULL, &p) != 0 || !p) return 0;
+    const uint16_t *x = (const uint16_t *)p + (size_t)row_off * (size_t)cols;
+    double rms[4] = {0}, mx[4] = {0}, hf[4] = {0};
+    int nan_c[4] = {0};
+    int qsz = rows / 4;
+    if (qsz < 1) qsz = 1;
+    int total_nan = 0;
+    double max_rms = 0.0, min_rms = 1e30, max_abs = 0.0, max_hf = 0.0, min_hf = 1e30;
+    for (int q = 0; q < 4; q++) {
+        int r0 = q * qsz, r1 = (q == 3) ? rows : (q + 1) * qsz;
+        double s2 = 0.0, dh = 0.0;
+        size_t cnt = 0, hcnt = 0;
+        for (int r = r0; r < r1; r++) {
+            const uint16_t *row = x + (size_t)r * (size_t)cols;
+            const uint16_t *prev = (r > r0) ? (x + (size_t)(r - 1) * (size_t)cols) : NULL;
+            for (int c = 0; c < cols; c++) {
+                float v = h2f(row[c]);
+                if (!isfinite(v)) { nan_c[q]++; total_nan++; continue; }
+                double av = fabs((double)v);
+                if (av > mx[q]) mx[q] = av;
+                s2 += (double)v * (double)v;
+                cnt++;
+                if (prev && (c & 7) == 0) {
+                    float pv = h2f(prev[c]);
+                    if (isfinite(pv)) { dh += fabs((double)v - (double)pv); hcnt++; }
+                }
+            }
+        }
+        rms[q] = cnt ? sqrt(s2 / (double)cnt) : 0.0;
+        hf[q]  = hcnt ? (dh / (double)hcnt) : 0.0;
+        if (rms[q] > max_rms) max_rms = rms[q];
+        if (rms[q] < min_rms) min_rms = rms[q];
+        if (mx[q] > max_abs) max_abs = mx[q];
+        if (hf[q] > max_hf) max_hf = hf[q];
+        if (hf[q] < min_hf) min_hf = hf[q];
+    }
+    AHardwareBuffer_unlock(m->buf, NULL);
+
+    if (total_nan > 0 || max_rms < 1e-5 || max_abs > 60000.0) {
+        LOGE("SANITY FAIL %s b%d: nan=%d max_rms=%.5f max_abs=%.1f | Q0(%.3f/%.1f) Q1(%.3f/%.1f) Q2(%.3f/%.1f) Q3(%.3f/%.1f)",
+             tag, blk, total_nan, max_rms, max_abs,
+             rms[0], mx[0], rms[1], mx[1], rms[2], mx[2], rms[3], mx[3]);
+        return -7;
+    }
+    if (check_quads && rows >= 64) {
+        double rms_ratio = max_rms / (min_rms > 1e-4 ? min_rms : 1e-4);
+        double hf_ratio  = max_hf  / (min_hf  > 1e-4 ? min_hf  : 1e-4);
+        if (rms_ratio > 25.0 || hf_ratio > 15.0) {
+            LOGE("SANITY FAIL %s b%d: quadrant anomaly rms_ratio=%.1f hf_ratio=%.1f | rms=[%.3f,%.3f,%.3f,%.3f] hf=[%.3f,%.3f,%.3f,%.3f]",
+                 tag, blk, rms_ratio, hf_ratio,
+                 rms[0], rms[1], rms[2], rms[3], hf[0], hf[1], hf[2], hf[3]);
+            return -7;
+        }
+        if (rms_ratio > 6.0 || hf_ratio > 6.0) {
+            LOGI("SANITY WARN %s b%d: rms_ratio=%.1f hf_ratio=%.1f | rms=[%.3f,%.3f,%.3f,%.3f] hf=[%.3f,%.3f,%.3f,%.3f]",
+                 tag, blk, rms_ratio, hf_ratio,
+                 rms[0], rms[1], rms[2], rms[3], hf[0], hf[1], hf[2], hf[3]);
+        }
+    }
+    return 0;
+}
+
 /* Probe whether on-device MDLA supports dynamic W8A16 BATCH_MATMUL (QUANT16_SYMM x QUANT8_SYMM -> QUANT16_SYMM).
  * Guarded by getSupportedOperationsForDevices + tiny 64x64 compile; returns 1 if safe, 0 -> automatic FP16 fallback. */
 static int kd_probe_w8a16_bmm(NeuronAPI *api, uint32_t l1_kb) {
@@ -277,6 +480,7 @@ static int kd_probe_w8a16_bmm(NeuronAPI *api, uint32_t l1_kb) {
     uint32_t ins[2] = {tx, tw}, outs[1] = {yf};
     api->Model_identifyInputsAndOutputs(b.mdl, 2, ins, 1, outs);
     int r = b.err ? b.err : api->Model_finish(b.mdl);
+    mb_free_meta(&b);
     if (r) { if (b.mdl) api->Model_free(b.mdl); LOGI("W8A16 probe: model finish rc=%d -> FP16 fallback", r); return 0; }
     const NeuronDevice *d = api->mdla;
     if (api->Model_getSupportedOperationsForDevices) {
@@ -319,12 +523,29 @@ static void kd_quant_mat_f16_to_q8(const uint16_t *src, int8_t *q_dst, uint16_t 
 
 static int kd_anima_pick_nq(uint32_t T, uint32_t l1_kb) {
     if (T < 1024) return 1;
-    const double l1_b = (double)(l1_kb > 0 ? l1_kb : 7168) * 1024.0 * 1.15;
-    if ((double)T * T * 2.0 <= l1_b) return 1;
-    for (int nq = 2; nq <= 8; nq++) {
-        if ((T % (uint32_t)nq) == 0 && (double)(T / (uint32_t)nq) * T * 2.0 <= l1_b) return nq;
+    const double l1_b = (double)(l1_kb > 0 ? l1_kb : 2048) * 1024.0 * 1.15;
+    if ((double)T * (double)T * 2.0 <= l1_b) return 1;
+    for (int nq = 2; nq <= 32; nq++) {
+        if ((T % (uint32_t)nq) == 0 && (double)(T / (uint32_t)nq) * (double)T * 2.0 <= l1_b) return nq;
     }
-    return (T >= 2048 && (T % 4) == 0) ? 4 : 1;
+    for (int nq = 32; nq >= 2; nq--) {
+        if ((T % (uint32_t)nq) == 0) return nq;
+    }
+    return 1;
+}
+
+static int kd_anima_pick_ca_nq(uint32_t T, uint32_t C, uint32_t l1_kb) {
+    const double l1_b = (double)(l1_kb > 0 ? l1_kb : 2048) * 1024.0 * 1.15;
+    if ((double)T * (double)C * 2.0 <= l1_b) return 1;
+    for (int nq = 2; nq <= 32; nq++) {
+        if ((T % (uint32_t)nq) == 0 && (double)(T / (uint32_t)nq) * (double)C * 2.0 <= l1_b) return nq;
+    }
+    return (T >= 1024 && (T % 4) == 0) ? 4 : 1;
+}
+
+static int kd_anima_pick_mlp_chunks(uint32_t l1_kb) {
+    /* 7168 / 4096 KB: F=4 (FC=2048, identical to existing 9300+..9500); < 4096 KB (e.g. 2048 KB): F=8 (FC=1024) */
+    return (l1_kb > 0 && l1_kb < 4096) ? 8 : 4;
 }
 
 /* FP16-overflow-free LayerNorm(x)*sc1 + shf using MDLA L2_NORMALIZATION.
@@ -402,7 +623,7 @@ static uint32_t build_attn(
             oh[h] = op_bmm3(b, pr, vh[h], 1, TQ, DH, f0, f0);
         } else {
             uint32_t qc_len = TQ / (uint32_t)n_qchunks;
-            uint32_t qp[8], op[9];
+            uint32_t qp[32], op[33];
             for (int c = 0; c < n_qchunks; c++) qp[c] = mb_f16_3d(b, 1, qc_len, DH);
             { uint32_t ins[3] = {qh[h], i1, nq_c}; mb_op(b, ANEURALNETWORKS_SPLIT, 3, ins, (uint32_t)n_qchunks, qp); }
             for (int c = 0; c < n_qchunks; c++) {
@@ -427,13 +648,20 @@ static uint32_t build_attn(
     return attn_2d;
 }
 
-/* Build dynamic-weight L1-tiled 1-block Anima graph (FP16: 33/34 inputs; W8A16: +13 row-scale inputs -> 46/47 inputs) */
-static int build_anima_block_model(NeuronAPI *api, uint32_t T, uint32_t C, int use_mask, uint32_t l1_kb, int w8a16, NeuronModel **out_mdl) {
-    const uint32_t D = 2048, CD = 1024, FC = 2048, H = 16, DH = 128;
+/* Build dynamic-weight L1-tiled 1-block Anima graph (mlp_f=4 -> 13 weights; mlp_f=8 -> 21 weights) */
+static int build_anima_block_model(
+    NeuronAPI *api, uint32_t T, uint32_t C, int use_mask, uint32_t l1_kb, int w8a16,
+    NeuronModel **out_mdl, int *out_n_ops, int32_t **out_op_codes
+) {
+    const uint32_t D = 2048, CD = 1024, H = 16, DH = 128;
+    const int mlp_f = kd_anima_pick_mlp_chunks(l1_kb);
+    const uint32_t FC = 8192u / (uint32_t)mlp_f;
+    const int n_w = 5 + 2 * mlp_f;
     const int sa_qchunks = kd_anima_pick_nq(T, l1_kb);
+    const int ca_qchunks = kd_anima_pick_ca_nq(T, C, l1_kb);
 
     MBuilder b; mb_init(&b, api);
-    uint32_t in_ids[64]; int n_in = 0;
+    uint32_t in_ids[96]; int n_in = 0;
     uint32_t t_x    = mb_f16_2d(&b, T, D);      in_ids[n_in++] = t_x;      /* 0 */
     uint32_t t_ctx  = mb_f16_2d(&b, C, CD);     in_ids[n_in++] = t_ctx;    /* 1 */
     uint32_t t_cos  = mb_f16_3d(&b, 1, T, 64);  in_ids[n_in++] = t_cos;    /* 2 */
@@ -448,15 +676,21 @@ static int build_anima_block_model(NeuronAPI *api, uint32_t T, uint32_t C, int u
     }
     uint32_t t_nrm[4];
     for (int m = 0; m < 4; m++) { t_nrm[m] = mb_f16_3d(&b, 1, 1, DH); in_ids[n_in++] = t_nrm[m]; }
-    const uint32_t wn[13] = { 3 * D, D, D, 2 * D, D, FC, FC, FC, FC, D, D, D, D };
-    const uint32_t wk[13] = { D, D, D, CD, D, D, D, D, D, FC, FC, FC, FC };
-    uint32_t t_w[13], t_ws[13] = {0};
-    for (int i = 0; i < 13; i++) {
+    uint32_t wn[21], wk[21];
+    wn[0] = 3 * D; wk[0] = D;
+    wn[1] = D;     wk[1] = D;
+    wn[2] = D;     wk[2] = D;
+    wn[3] = 2 * D; wk[3] = CD;
+    wn[4] = D;     wk[4] = D;
+    for (int c = 0; c < mlp_f; c++) { wn[5 + c] = FC; wk[5 + c] = D; }
+    for (int c = 0; c < mlp_f; c++) { wn[5 + mlp_f + c] = D; wk[5 + mlp_f + c] = FC; }
+    uint32_t t_w[21], t_ws[21] = {0};
+    for (int i = 0; i < n_w; i++) {
         t_w[i] = w8a16 ? mb_q8_2d(&b, wn[i], wk[i], 1.0f / 127.0f) : mb_f16_2d(&b, wn[i], wk[i]);
         in_ids[n_in++] = t_w[i];
     }
     if (w8a16) {
-        for (int i = 0; i < 13; i++) {
+        for (int i = 0; i < n_w; i++) {
             t_ws[i] = mb_f16_2d(&b, 1, wn[i]);
             in_ids[n_in++] = t_ws[i];
         }
@@ -521,16 +755,16 @@ static int build_anima_block_model(NeuronAPI *api, uint32_t T, uint32_t C, int u
     { uint32_t i_[2] = {cv_r, perm_102}, o_[1] = {cv_h}; mb_op(&b, ANEURALNETWORKS_TRANSPOSE, 2, i_, 1, o_); }
     cq_h = build_rms3(&b, cq_h, t_nrm[2], H, T, DH, act_none, ax_neg1, c_rmss);
     ck_h = build_rms3(&b, ck_h, t_nrm[3], H, C, DH, act_none, ax_neg1, c_rmss);
-    uint32_t ca_o = build_attn(&b, cq_h, ck_h, cv_h, 0xFFFFFFFFu, H, T, C, DH, 1, act_none, f0, t1, beta1, ax_neg1, perm_102, sh_td, i0, i1);
+    uint32_t ca_o = build_attn(&b, cq_h, ck_h, cv_h, 0xFFFFFFFFu, H, T, C, DH, ca_qchunks, act_none, f0, t1, beta1, ax_neg1, perm_102, sh_td, i0, i1);
     uint32_t ca_p = w8a16 ? op_bmm2_w8a16(&b, op_quant16(&b, ca_o, T, D), t_w[4], t_ws[4], T, D, act_none, f0, t1)
                           : op_bmm2(&b, ca_o, t_w[4], T, D, f0, t1);
     uint32_t x2 = op_bin2(&b, ANEURALNETWORKS_ADD, x1, op_bin2(&b, ANEURALNETWORKS_MUL, ca_p, t_gt[1], T, D, act_none), T, D, act_none);
 
-    /* 3. MLP (GELU tanh, F-chunked x4 into 2048-wide L1-resident tiles: 572 ms -> 163 ms!) */
+    /* 3. MLP (GELU tanh, F-chunked x4 or x8 based on L1) */
     uint32_t h2 = build_ln_mod(&b, x2, t_sh[2], t_sc[2], t_lns[2], T, D, act_none, ax1, i1, ax_neg1, c_sqrtd);
     uint32_t h2_q = w8a16 ? op_quant16(&b, h2, T, D) : 0;
     uint32_t m2_acc = 0;
-    for (int c = 0; c < 4; c++) {
+    for (int c = 0; c < mlp_f; c++) {
         uint32_t u  = w8a16 ? op_bmm2_w8a16(&b, h2_q, t_w[5 + c], t_ws[5 + c], T, FC, act_none, f0, t1)
                             : op_bmm2(&b, h2, t_w[5 + c], T, FC, f0, t1);
         uint32_t au = op_bin2(&b, ANEURALNETWORKS_MUL, u, cg_a, T, FC, act_none);
@@ -539,8 +773,8 @@ static int build_anima_block_model(NeuronAPI *api, uint32_t T, uint32_t C, int u
         { uint32_t i_[1] = {z}, o_[1] = {tz}; mb_op(&b, ANEURALNETWORKS_TANH, 1, i_, 1, o_); }
         uint32_t g1 = op_bin2(&b, ANEURALNETWORKS_ADD, tz, cg_1, T, FC, act_none);
         uint32_t gu = op_bin2(&b, ANEURALNETWORKS_MUL, op_bin2(&b, ANEURALNETWORKS_MUL, u, cg_h, T, FC, act_none), g1, T, FC, act_none);
-        uint32_t oc = w8a16 ? op_bmm2_w8a16(&b, op_quant16(&b, gu, T, FC), t_w[9 + c], t_ws[9 + c], T, D, act_none, f0, t1)
-                            : op_bmm2(&b, gu, t_w[9 + c], T, D, f0, t1);
+        uint32_t oc = w8a16 ? op_bmm2_w8a16(&b, op_quant16(&b, gu, T, FC), t_w[5 + mlp_f + c], t_ws[5 + mlp_f + c], T, D, act_none, f0, t1)
+                            : op_bmm2(&b, gu, t_w[5 + mlp_f + c], T, D, f0, t1);
         m2_acc = (c == 0) ? oc : op_bin2(&b, ANEURALNETWORKS_ADD, m2_acc, oc, T, D, act_none);
     }
     uint32_t x_out = op_bin2(&b, ANEURALNETWORKS_ADD, x2, op_bin2(&b, ANEURALNETWORKS_MUL, m2_acc, t_gt[2], T, D, act_none), T, D, act_none);
@@ -548,13 +782,22 @@ static int build_anima_block_model(NeuronAPI *api, uint32_t T, uint32_t C, int u
     uint32_t mo[1] = {x_out};
     api->Model_identifyInputsAndOutputs(b.mdl, (uint32_t)n_in, in_ids, 1, mo);
     int r = b.err ? b.err : api->Model_finish(b.mdl);
-    if (r) { api->Model_free(b.mdl); return r; }
+    if (r) { api->Model_free(b.mdl); mb_free_meta(&b); return r; }
     *out_mdl = b.mdl;
+    if (out_n_ops) *out_n_ops = b.n_ops;
+    if (out_op_codes) { *out_op_codes = b.op_codes; b.op_codes = NULL; }
+    mb_free_meta(&b);
     return 0;
 }
 
 /* ---------------- Engine Instance ---------------- */
 static _Atomic int g_abort = 0;
+
+typedef struct KdAnimaLora KdAnimaLora;
+static void kd_anima_lora_free(KdAnimaLora *l);
+static int  kd_anima_lora_has_blk(const KdAnimaLora *l, int blk);
+static void kd_anima_lora_apply_mat(const KdAnimaLora *l, int blk, int mat_idx, uint16_t *W, int N, int K);
+static void kd_anima_lora_log_step(const KdAnimaLora *l, double step_lora_ms, int step_lora_blks, int w_slots);
 
 typedef struct {
     NeuronAPI api;
@@ -564,7 +807,7 @@ typedef struct {
 
     char dir[512];
     char wdir[512];
-    int nb, T, C, fmt, use_w8a16;
+    int nb, T, C, fmt, use_w8a16, mlp_f, n_w, w_slots, sanity, step_count;
     int cur_T, cur_mask;
     uint32_t l1_kb;
     _Atomic int done;
@@ -572,12 +815,18 @@ typedef struct {
     /* Unpacked embed [2048, 68] & final [64, 2048] in fp32 (tiny: 557 KB + 524 KB) */
     float *wemb;
     float *wfin;
+    float *wfin_base;   /* clean copy of final [64, 2048] for on-the-fly LoRA reset/re-apply */
     /* Pre-scaled norms [nb][4][128] in fp16 (Q=w_q, K=w_k*sqrt(128) for L2_NORMALIZATION RMSNorm) */
     uint16_t *norms_h;
 
-    /* Double-buffered AHWB weights (2 slots x 13 matrices; 240 MB fp16 or 120 MB w8a16) */
-    AhwbMem wmem[2][13];
-    uint16_t *wsc[2][13]; /* per-row fp16 absmax scales when use_w8a16 == 1 */
+    /* On-the-fly LoRA state (NULL when no block LoRA is active -> byte-exact original path) */
+    KdAnimaLora *lora;
+    double step_lora_ms;
+    int step_lora_blks;
+
+    /* AHWB weights (w_slots=1 streaming or 2 double-buffered; 13 matrices for F=4, 21 for F=8) */
+    AhwbMem wmem[2][21];
+    uint16_t *wsc[2][21]; /* per-row fp16 absmax scales when use_w8a16 == 1 */
     uint8_t *raw_wbuf;    /* scratch for file read (fp16/q8/q4/i8) */
     uint16_t *mlp_tmp;    /* 32 MB CPU scratch for unpacking before split/quant */
     size_t raw_wbytes;
@@ -603,10 +852,24 @@ static int read_exact(const char *path, void *buf, size_t bytes) {
     return got == bytes ? 0 : -2;
 }
 
+static int kd_write_file_atomic(const char *path, const void *buf, size_t len) {
+    char ptmp[740];
+    int n = snprintf(ptmp, sizeof(ptmp), "%s.part", path);
+    if (n <= 0 || (size_t)n >= sizeof(ptmp)) return -1;
+    FILE *f = fopen(ptmp, "wb");
+    if (!f) return -2;
+    int ok = (fwrite(buf, 1, len, f) == len);
+    if (fclose(f) != 0) ok = 0;
+    if (!ok) { unlink(ptmp); return -3; }
+    if (rename(ptmp, path) != 0) { unlink(ptmp); return -4; }
+    return 0;
+}
+
 /* Read weights_b<blk>.f16 (fp16/q8/q4/i8) and unpack directly into locked AHWB buffers of slot */
 static int load_block_into_slot(DEng *e, int blk, int slot) {
     if (e->loaded_blk[slot] == blk) return 0;
     const int D = 2048, CD = 1024, F = 8192, fmt = e->fmt;
+    const int nf = e->mlp_f, FC = F / nf, n_w = e->n_w;
     char path[640];
     snprintf(path, sizeof(path), "%s/weights_b%d.f16", e->wdir[0] ? e->wdir : e->dir, blk);
     if (read_exact(path, e->raw_wbuf, e->raw_wbytes) != 0) {
@@ -614,47 +877,64 @@ static int load_block_into_slot(DEng *e, int blk, int slot) {
         return -1;
     }
 
-    void *dst[13] = {0};
-    for (int i = 0; i < 13; i++) {
+    void *dst[21] = {0};
+    for (int i = 0; i < n_w; i++) {
         if (AHardwareBuffer_lock(e->wmem[slot][i].buf, AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN, -1, NULL, &dst[i]) != 0 || !dst[i]) {
             for (int j = 0; j < i; j++) AHardwareBuffer_unlock(e->wmem[slot][j].buf, NULL);
             return -2;
         }
     }
     const uint8_t *p = e->raw_wbuf;
+    const KdAnimaLora *lora = kd_anima_lora_has_blk(e->lora, blk) ? e->lora : NULL;
+    double lora_ms = 0.0;
+    #define KD_APPLY_LORA_MAT(mat_idx, wptr, nrows, ncols) do { \
+        if (lora) { \
+            double tl0_ = now_ms(); \
+            kd_anima_lora_apply_mat(lora, blk, (mat_idx), (wptr), (nrows), (ncols)); \
+            lora_ms += now_ms() - tl0_; \
+        } \
+    } while (0)
+
     if (e->use_w8a16) {
         int8_t *wqkv = (int8_t *)dst[0];
         int8_t *wckv = (int8_t *)dst[3];
         for (int q = 0; q < 3; q++) {
             kd_unpack_mat_f16_mt(p, e->mlp_tmp, D, D, fmt); p += kd_wbytes((size_t)D * D, fmt);
+            KD_APPLY_LORA_MAT(q, e->mlp_tmp, D, D);
             kd_quant_mat_f16_to_q8(e->mlp_tmp, wqkv + (size_t)q * D * D, e->wsc[slot][0] + q * D, D, D);
         }
         kd_unpack_mat_f16_mt(p, e->mlp_tmp, D, D, fmt); p += kd_wbytes((size_t)D * D, fmt);
+        KD_APPLY_LORA_MAT(3, e->mlp_tmp, D, D);
         kd_quant_mat_f16_to_q8(e->mlp_tmp, (int8_t *)dst[1], e->wsc[slot][1], D, D);
         kd_unpack_mat_f16_mt(p, e->mlp_tmp, D, D, fmt); p += kd_wbytes((size_t)D * D, fmt);
+        KD_APPLY_LORA_MAT(4, e->mlp_tmp, D, D);
         kd_quant_mat_f16_to_q8(e->mlp_tmp, (int8_t *)dst[2], e->wsc[slot][2], D, D);
         for (int q = 0; q < 2; q++) {
             kd_unpack_mat_f16_mt(p, e->mlp_tmp, D, CD, fmt); p += kd_wbytes((size_t)D * CD, fmt);
+            KD_APPLY_LORA_MAT(5 + q, e->mlp_tmp, D, CD);
             kd_quant_mat_f16_to_q8(e->mlp_tmp, wckv + (size_t)q * D * CD, e->wsc[slot][3] + q * D, D, CD);
         }
         kd_unpack_mat_f16_mt(p, e->mlp_tmp, D, D, fmt); p += kd_wbytes((size_t)D * D, fmt);
+        KD_APPLY_LORA_MAT(7, e->mlp_tmp, D, D);
         kd_quant_mat_f16_to_q8(e->mlp_tmp, (int8_t *)dst[4], e->wsc[slot][4], D, D);
         kd_unpack_mat_f16_mt(p, e->mlp_tmp, F, D, fmt); p += kd_wbytes((size_t)F * D, fmt);
-        for (int c = 0; c < 4; c++)
-            kd_quant_mat_f16_to_q8(e->mlp_tmp + (size_t)c * D * D, (int8_t *)dst[5 + c], e->wsc[slot][5 + c], D, D);
+        KD_APPLY_LORA_MAT(8, e->mlp_tmp, F, D);
+        for (int c = 0; c < nf; c++)
+            kd_quant_mat_f16_to_q8(e->mlp_tmp + (size_t)c * FC * D, (int8_t *)dst[5 + c], e->wsc[slot][5 + c], FC, D);
         kd_unpack_mat_f16_mt(p, e->mlp_tmp, D, F, fmt); p += kd_wbytes((size_t)D * F, fmt);
-        for (int c = 0; c < 4; c++) {
-            int8_t *dc = (int8_t *)dst[9 + c];
-            uint16_t *sc = e->wsc[slot][9 + c];
+        KD_APPLY_LORA_MAT(9, e->mlp_tmp, D, F);
+        for (int c = 0; c < nf; c++) {
+            int8_t *dc = (int8_t *)dst[5 + nf + c];
+            uint16_t *sc = e->wsc[slot][5 + nf + c];
             for (int r2 = 0; r2 < D; r2++) {
-                const uint16_t *sr = e->mlp_tmp + (size_t)r2 * F + (size_t)c * D;
-                int8_t *qr = dc + (size_t)r2 * D;
+                const uint16_t *sr = e->mlp_tmp + (size_t)r2 * F + (size_t)c * FC;
+                int8_t *qr = dc + (size_t)r2 * FC;
                 float mx = 0.0f;
-                for (int k = 0; k < D; k++) { float a = fabsf(h2f(sr[k])); if (a > mx) mx = a; }
+                for (int k = 0; k < FC; k++) { float a = fabsf(h2f(sr[k])); if (a > mx) mx = a; }
                 if (mx < 1e-8f) mx = 1e-8f;
                 sc[r2] = f2h(mx);
                 const float inv = 127.0f / mx;
-                for (int k = 0; k < D; k++) {
+                for (int k = 0; k < FC; k++) {
                     int iv = (int)lrintf(h2f(sr[k]) * inv);
                     if (iv < -127) iv = -127; else if (iv > 127) iv = 127;
                     qr[k] = (int8_t)iv;
@@ -665,24 +945,36 @@ static int load_block_into_slot(DEng *e, int blk, int slot) {
         uint16_t *wqkv = (uint16_t *)dst[0];
         uint16_t *wckv = (uint16_t *)dst[3];
         kd_unpack_mat_f16_mt(p, wqkv + 0 * (size_t)D * D, D, D, fmt);  p += kd_wbytes((size_t)D * D, fmt);
+        KD_APPLY_LORA_MAT(0, wqkv + 0 * (size_t)D * D, D, D);
         kd_unpack_mat_f16_mt(p, wqkv + 1 * (size_t)D * D, D, D, fmt);  p += kd_wbytes((size_t)D * D, fmt);
+        KD_APPLY_LORA_MAT(1, wqkv + 1 * (size_t)D * D, D, D);
         kd_unpack_mat_f16_mt(p, wqkv + 2 * (size_t)D * D, D, D, fmt);  p += kd_wbytes((size_t)D * D, fmt);
+        KD_APPLY_LORA_MAT(2, wqkv + 2 * (size_t)D * D, D, D);
         kd_unpack_mat_f16_mt(p, (uint16_t *)dst[1], D, D, fmt);        p += kd_wbytes((size_t)D * D, fmt);
+        KD_APPLY_LORA_MAT(3, (uint16_t *)dst[1], D, D);
         kd_unpack_mat_f16_mt(p, (uint16_t *)dst[2], D, D, fmt);        p += kd_wbytes((size_t)D * D, fmt);
+        KD_APPLY_LORA_MAT(4, (uint16_t *)dst[2], D, D);
         kd_unpack_mat_f16_mt(p, wckv + 0 * (size_t)D * CD, D, CD, fmt); p += kd_wbytes((size_t)D * CD, fmt);
+        KD_APPLY_LORA_MAT(5, wckv + 0 * (size_t)D * CD, D, CD);
         kd_unpack_mat_f16_mt(p, wckv + 1 * (size_t)D * CD, D, CD, fmt); p += kd_wbytes((size_t)D * CD, fmt);
+        KD_APPLY_LORA_MAT(6, wckv + 1 * (size_t)D * CD, D, CD);
         kd_unpack_mat_f16_mt(p, (uint16_t *)dst[4], D, D, fmt);        p += kd_wbytes((size_t)D * D, fmt);
-        /* MLP1 [8192, 2048] -> 4 contiguous [2048, 2048] row chunks (works for fp16/q8/q4/i8) */
+        KD_APPLY_LORA_MAT(7, (uint16_t *)dst[4], D, D);
+        /* MLP1 [8192, 2048] -> nf contiguous [FC, 2048] row chunks */
         kd_unpack_mat_f16_mt(p, e->mlp_tmp, F, D, fmt);                p += kd_wbytes((size_t)F * D, fmt);
-        for (int c = 0; c < 4; c++) memcpy(dst[5 + c], e->mlp_tmp + (size_t)c * D * D, (size_t)D * D * 2);
-        /* MLP2 [2048, 8192] -> 4 [2048, 2048] column slices */
+        KD_APPLY_LORA_MAT(8, e->mlp_tmp, F, D);
+        for (int c = 0; c < nf; c++) memcpy(dst[5 + c], e->mlp_tmp + (size_t)c * FC * D, (size_t)FC * D * 2);
+        /* MLP2 [2048, 8192] -> nf [2048, FC] column slices */
         kd_unpack_mat_f16_mt(p, e->mlp_tmp, D, F, fmt);                p += kd_wbytes((size_t)D * F, fmt);
-        for (int c = 0; c < 4; c++) {
-            uint16_t *dc = (uint16_t *)dst[9 + c];
-            for (int r2 = 0; r2 < D; r2++) memcpy(dc + (size_t)r2 * D, e->mlp_tmp + (size_t)r2 * F + (size_t)c * D, (size_t)D * 2);
+        KD_APPLY_LORA_MAT(9, e->mlp_tmp, D, F);
+        for (int c = 0; c < nf; c++) {
+            uint16_t *dc = (uint16_t *)dst[5 + nf + c];
+            for (int r2 = 0; r2 < D; r2++) memcpy(dc + (size_t)r2 * FC, e->mlp_tmp + (size_t)r2 * F + (size_t)c * FC, (size_t)FC * 2);
         }
     }
-    for (int i = 0; i < 13; i++) AHardwareBuffer_unlock(e->wmem[slot][i].buf, NULL);
+    #undef KD_APPLY_LORA_MAT
+    if (lora) { e->step_lora_ms += lora_ms; e->step_lora_blks++; }
+    for (int i = 0; i < n_w; i++) AHardwareBuffer_unlock(e->wmem[slot][i].buf, NULL);
     e->loaded_blk[slot] = blk;
     return 0;
 }
@@ -741,7 +1033,7 @@ static void *final_worker(void *a_) {
 static void deng_free(DEng *e) {
     if (!e) return;
     for (int s = 0; s < 2; s++) {
-        for (int i = 0; i < 13; i++) { ahwb_free(&e->api, &e->wmem[s][i]); free(e->wsc[s][i]); }
+        for (int i = 0; i < 21; i++) { ahwb_free(&e->api, &e->wmem[s][i]); free(e->wsc[s][i]); }
         ahwb_free(&e->api, &e->xmem[s]);
     }
     ahwb_free(&e->api, &e->ctx_mem);
@@ -750,7 +1042,8 @@ static void deng_free(DEng *e) {
     ahwb_free(&e->api, &e->mask_mem);
     if (e->cmp) e->api.Compilation_free(e->cmp);
     if (e->mdl) e->api.Model_free(e->mdl);
-    free(e->wemb); free(e->wfin); free(e->norms_h); free(e->raw_wbuf); free(e->mlp_tmp);
+    kd_anima_lora_free(e->lora);
+    free(e->wemb); free(e->wfin); free(e->wfin_base); free(e->norms_h); free(e->raw_wbuf); free(e->mlp_tmp);
     free(e);
 }
 
@@ -762,28 +1055,44 @@ static int deng_ensure_graph(DEng *e, int want_T, int want_mask) {
     e->cur_T = 0; e->cur_mask = 0; e->cache_hit = 0; e->cache_bytes = 0;
 
     char cpath[640];
-    snprintf(cpath, sizeof(cpath), "%s/kd_anima_%s_l1%u_%s_t%d_c%d%s_v5.bin",
+    snprintf(cpath, sizeof(cpath), "%s/kd_anima_%s_l1%u_%s_t%d_c%d%s%s_v5.bin",
              e->dir, e->api.mdla_tag, e->l1_kb, e->use_w8a16 ? "w8a16" : "fp16",
-             want_T, e->C, want_mask ? "_m" : "");
+             want_T, e->C, want_mask ? "_m" : "", (e->mlp_f == 8) ? "_f8" : "");
     double t0 = now_ms();
     int restored = 0;
     struct stat st;
-    if (e->api.Model_restoreFromCompiledNetwork && stat(cpath, &st) == 0 && st.st_size > 1024) {
-        void *cbuf = malloc((size_t)st.st_size);
-        if (cbuf && read_exact(cpath, cbuf, (size_t)st.st_size) == 0) {
-            int rr = e->api.Model_restoreFromCompiledNetwork(&e->mdl, &e->cmp, cbuf, (size_t)st.st_size);
-            if (rr == 0 && e->mdl && e->cmp) {
-                restored = 1;
-                e->cache_hit = 1;
-                e->cache_bytes = (size_t)st.st_size;
-                e->last_compile_ms = now_ms() - t0;
+    if (e->api.Model_restoreFromCompiledNetwork && stat(cpath, &st) == 0) {
+        if (st.st_size <= 1024) {
+            LOGI("anima removing tiny corrupt cache %s (%lld B)", cpath, (long long)st.st_size);
+            unlink(cpath);
+        } else {
+            void *cbuf = malloc((size_t)st.st_size);
+            if (cbuf) {
+                int rd_ok = (read_exact(cpath, cbuf, (size_t)st.st_size) == 0);
+                int rr = rd_ok ? e->api.Model_restoreFromCompiledNetwork(&e->mdl, &e->cmp, cbuf, (size_t)st.st_size) : -1;
+                if (rr == 0 && e->mdl && e->cmp) {
+                    restored = 1;
+                    e->cache_hit = 1;
+                    e->cache_bytes = (size_t)st.st_size;
+                    e->last_compile_ms = now_ms() - t0;
+                } else {
+                    if (e->cmp) { e->api.Compilation_free(e->cmp); e->cmp = NULL; }
+                    if (e->mdl) { e->api.Model_free(e->mdl); e->mdl = NULL; }
+                    LOGI("anima cache restore failed (rd=%d rr=%d) -> unlinking %s", rd_ok, rr, cpath);
+                    unlink(cpath);
+                }
+                free(cbuf);
             }
         }
-        free(cbuf);
     }
     if (!restored) {
         t0 = now_ms();
-        int r = build_anima_block_model(&e->api, (uint32_t)want_T, (uint32_t)e->C, want_mask, e->l1_kb, e->use_w8a16, &e->mdl);
+        int n_ops = 0;
+        int32_t *op_codes = NULL;
+        int r = build_anima_block_model(&e->api, (uint32_t)want_T, (uint32_t)e->C, want_mask, e->l1_kb, e->use_w8a16,
+                                        &e->mdl, &n_ops, &op_codes);
+        if (!r) r = kd_check_model_supported(&e->api, e->mdl, op_codes, n_ops, "anima_blk");
+        free(op_codes);
         const NeuronDevice *d = e->api.mdla;
         if (!r) r = e->api.Compilation_createForDevices(e->mdl, &d, 1, &e->cmp);
         if (!r) e->api.Compilation_setPreference(e->cmp, ANEURALNETWORKS_PREFER_SUSTAINED_SPEED);
@@ -803,12 +1112,8 @@ static int deng_ensure_graph(DEng *e, int want_T, int want_mask) {
             if (e->api.Compilation_getCompiledNetworkSize(e->cmp, &csz) == 0 && csz > 0) {
                 void *cbuf = malloc(csz);
                 if (cbuf && e->api.Compilation_storeCompiledNetwork(e->cmp, cbuf, csz) == 0) {
-                    char ptmp[660]; snprintf(ptmp, sizeof(ptmp), "%s.part", cpath);
-                    FILE *cf = fopen(ptmp, "wb");
-                    if (cf) {
-                        if (fwrite(cbuf, 1, csz, cf) == csz) { fclose(cf); rename(ptmp, cpath); }
-                        else { fclose(cf); unlink(ptmp); }
-                    }
+                    int wr = kd_write_file_atomic(cpath, cbuf, csz);
+                    if (wr != 0) LOGI("anima cache write failed rc=%d (%s)", wr, cpath);
                     e->cache_bytes = csz;
                 }
                 free(cbuf);
@@ -822,7 +1127,10 @@ static int deng_ensure_graph(DEng *e, int want_T, int want_mask) {
     return 0;
 }
 
+static void kd_vdec_mdla_drop(void);
+
 static DEng *deng_open_impl(const char *dir, const char *wdir, int nb, int T, int C) {
+    kd_vdec_mdla_drop();
     const int D = 2048, CD = 1024, F = 8192, DH = 128;
     DEng *e = calloc(1, sizeof(*e));
     if (!e) return NULL;
@@ -862,7 +1170,9 @@ static DEng *deng_open_impl(const char *dir, const char *wdir, int nb, int T, in
         }
         unpack_hmx_fp16(hmx_fin, row_fin, 64, D);
         e->wfin = malloc((size_t)64 * D * 4);
-        for (size_t i = 0; i < (size_t)64 * D; i++) e->wfin[i] = h2f(row_fin[i]);
+        e->wfin_base = malloc((size_t)64 * D * 4);
+        if (!e->wfin || !e->wfin_base) { free(hmx_fin); free(row_fin); deng_free(e); return NULL; }
+        for (size_t i = 0; i < (size_t)64 * D; i++) e->wfin[i] = e->wfin_base[i] = h2f(row_fin[i]);
         free(hmx_fin); free(row_fin);
     }
 
@@ -883,9 +1193,15 @@ static DEng *deng_open_impl(const char *dir, const char *wdir, int nb, int T, in
         }
     }
 
-    e->l1_kb = 0;
-    if (e->api.getL1MemorySizeKb) e->api.getL1MemorySizeKb(&e->l1_kb);
-    if (e->l1_kb == 0) e->l1_kb = 7168;
+    e->l1_kb = kd_query_l1_kb(&e->api, e->dir);
+    e->mlp_f = kd_anima_pick_mlp_chunks(e->l1_kb);
+    e->n_w = 5 + 2 * e->mlp_f;
+    e->sanity = kd_read_knob(e->dir, "KD_SANITY", 1);
+
+    /* Verify MDLA actually accepts FP16 before compiling/running (never silently fall back to CPU) */
+    if (!kd_probe_fp16_mdla(&e->api, e->l1_kb)) {
+        deng_free(e); return NULL;
+    }
 
     /* Determine weight format & optional W8A16 path (OFF by default; opt-in via KD_W8A16=1) */
     e->fmt = kd_fmt_of(e->wdir[0] ? e->wdir : e->dir);
@@ -904,25 +1220,44 @@ static DEng *deng_open_impl(const char *dir, const char *wdir, int nb, int T, in
         }
     }
 
-    /* Allocate double-buffered AHWB weights (13 buffers: 240 MB fp16 or 120 MB w8a16) + ping-pong x + cached inputs */
+    /* Choose 1-slot streaming (< 2200 MB free, e.g. 8 GB devices) vs 2-slot double-buffered prefetch (12 GB+) */
+    const long long avail_mb = read_mem_avail_mb();
+    int req_slots = kd_read_knob(e->dir, "KD_WEIGHT_SLOTS", 0);
+    if (req_slots == 1 || req_slots == 2) e->w_slots = req_slots;
+    else e->w_slots = (avail_mb > 0 && avail_mb < 2200) ? 1 : 2;
+
     const size_t welem = e->use_w8a16 ? 1u : 2u;
-    const uint32_t wn_rows[13] = { 3 * D, D, D, 2 * D, D, D, D, D, D, D, D, D, D };
-    size_t wsz[13] = {
-        (size_t)3 * D * D * welem, (size_t)D * D * welem, (size_t)D * D * welem,
-        (size_t)2 * D * CD * welem, (size_t)D * D * welem,
-        (size_t)D * D * welem, (size_t)D * D * welem, (size_t)D * D * welem, (size_t)D * D * welem,
-        (size_t)D * D * welem, (size_t)D * D * welem, (size_t)D * D * welem, (size_t)D * D * welem
-    };
-    for (int s = 0; s < 2; s++) {
-        for (int i = 0; i < 13; i++) {
-            if (ahwb_alloc(&e->api, e->createAHWB, &e->wmem[s][i], wsz[i]) != 0) {
-                LOGE("AHWB wmem[%d][%d] alloc failed", s, i); deng_free(e); return NULL;
-            }
+    const int nf = e->mlp_f, FC = F / nf, n_w = e->n_w;
+    uint32_t wn_rows[21];
+    size_t wsz[21];
+    wn_rows[0] = 3 * D; wsz[0] = (size_t)3 * D * D * welem;
+    wn_rows[1] = D;     wsz[1] = (size_t)D * D * welem;
+    wn_rows[2] = D;     wsz[2] = (size_t)D * D * welem;
+    wn_rows[3] = 2 * D; wsz[3] = (size_t)2 * D * CD * welem;
+    wn_rows[4] = D;     wsz[4] = (size_t)D * D * welem;
+    for (int c = 0; c < nf; c++) { wn_rows[5 + c] = (uint32_t)FC; wsz[5 + c] = (size_t)FC * D * welem; }
+    for (int c = 0; c < nf; c++) { wn_rows[5 + nf + c] = D;       wsz[5 + nf + c] = (size_t)D * FC * welem; }
+
+    for (int s = 0; s < e->w_slots; s++) {
+        int slot_err = 0;
+        for (int i = 0; i < n_w; i++) {
+            if (ahwb_alloc(&e->api, e->createAHWB, &e->wmem[s][i], wsz[i]) != 0) { slot_err = 1; break; }
             if (e->use_w8a16) {
                 e->wsc[s][i] = calloc(wn_rows[i], 2);
-                if (!e->wsc[s][i]) { deng_free(e); return NULL; }
+                if (!e->wsc[s][i]) { slot_err = 1; break; }
             }
         }
+        if (slot_err) {
+            for (int i = 0; i < n_w; i++) { ahwb_free(&e->api, &e->wmem[s][i]); free(e->wsc[s][i]); e->wsc[s][i] = NULL; }
+            if (s == 1) {
+                LOGI("AHWB slot 1 OOM (avail=%lld MB) -> falling back to 1-slot streaming", read_mem_avail_mb());
+                e->w_slots = 1;
+                break;
+            }
+            LOGE("AHWB wmem[0] alloc failed"); deng_free(e); return NULL;
+        }
+    }
+    for (int s = 0; s < 2; s++) {
         if (ahwb_alloc(&e->api, e->createAHWB, &e->xmem[s], (size_t)T * D * 2) != 0) {
             LOGE("AHWB xmem[%d] alloc failed", s); deng_free(e); return NULL;
         }
@@ -940,10 +1275,11 @@ static DEng *deng_open_impl(const char *dir, const char *wdir, int nb, int T, in
     e->mlp_tmp = malloc((size_t)F * D * 2);
     if (!e->raw_wbuf || !e->mlp_tmp) { deng_free(e); return NULL; }
 
-    LOGI("open OK: %d blocks, T=%d C=%d fmt=%s path=%s %s L1=%u KB | %s %.1f ms (cache %.1f KB) | avail=%lld MB rss=%lld MB",
+    LOGI("open OK: %d blocks, T=%d C=%d fmt=%s path=%s %s L1=%u KB mlp_f=%d sa_nq=%d ca_nq=%d w_slots=%d | %s %.1f ms (cache %.1f KB) | avail=%lld MB rss=%lld MB",
          nb, T, C, e->fmt == 1 ? "q8" : e->fmt == 2 ? "q4" : e->fmt == 3 ? "i8" : "fp16",
-         e->use_w8a16 ? "w8a16" : "fp16", e->api.mdla_tag, e->l1_kb,
-         e->cache_hit ? "cache-restore" : "compile", e->last_compile_ms,
+         e->use_w8a16 ? "w8a16" : "fp16", e->api.mdla_tag, e->l1_kb, e->mlp_f,
+         kd_anima_pick_nq((uint32_t)T, e->l1_kb), kd_anima_pick_ca_nq((uint32_t)T, (uint32_t)C, e->l1_kb),
+         e->w_slots, e->cache_hit ? "cache-restore" : "compile", e->last_compile_ms,
          e->cache_bytes / 1024.0, read_mem_avail_mb(), read_rss_mb());
     return e;
 }
@@ -955,6 +1291,8 @@ static int deng_step_impl(
     const int maxT = e->T, C = e->C, nb = e->nb, D = 2048, CD = 1024, DH = 128;
     double ts0 = now_ms();
     atomic_store(&e->done, 0);
+    e->step_lora_ms = 0.0;
+    e->step_lora_blks = 0;
 
     /* Automatically pick exact T=kvalid NO-MASK graph (eliminates +216 ms/blk broadcast mask overhead!) */
     int want_T = maxT, want_mask = 0;
@@ -1034,22 +1372,34 @@ static int deng_step_impl(
 
     if (pf0_active) { pthread_join(th0, NULL); if (pf0.err) return -2; }
 
-    /* Run all nb blocks on MDLA with double-buffered weight prefetch */
+    /* Run all nb blocks on MDLA (double-buffered prefetch when w_slots==2, streaming when w_slots==1) */
     uint16_t sh_h[3][2048], sc_h[3][2048], gt_h[3][2048];
     const size_t x_bytes = (size_t)T * D * 2;
     const size_t rope_bytes = (size_t)T * 64 * 2;
+    const int nf = e->mlp_f, FC = 8192 / nf, n_w = e->n_w;
+    uint32_t wn_rows[21];
+    wn_rows[0] = 3 * D; wn_rows[1] = D; wn_rows[2] = D; wn_rows[3] = 2 * D; wn_rows[4] = D;
+    for (int c = 0; c < nf; c++) wn_rows[5 + c] = (uint32_t)FC;
+    for (int c = 0; c < nf; c++) wn_rows[5 + nf + c] = D;
     double mdla_ms = 0.0, wait_ms = 0.0;
     int err = 0;
 
     for (int i = 0; i < nb && !err; i++) {
         if (atomic_load(&g_abort)) { err = -99; break; }
-        int cur_slot = i & 1;
-        int nxt_slot = (i + 1) & 1;
+        int x_in = i & 1, x_out = (i + 1) & 1;
+        int w_slot = (e->w_slots > 1) ? (i & 1) : 0;
+        int nxt_w_slot = (i + 1) & 1;
 
-        /* Start prefetching next block (or block 0 for next step after last block) */
+        if (e->w_slots == 1 && e->loaded_blk[0] != i) {
+            double tw0 = now_ms();
+            if (load_block_into_slot(e, i, 0) != 0) { err = -2; break; }
+            wait_ms += now_ms() - tw0;
+        }
+
+        /* Start prefetching next block when 2 weight slots are active */
         int nxt_blk = (i + 1 < nb) ? (i + 1) : 0;
-        int do_pf = (e->loaded_blk[nxt_slot] != nxt_blk) && (i + 1 < nb || (nb % 2 == 0));
-        PrefetchArg pfn = { e, nxt_blk, nxt_slot, 0 };
+        int do_pf = (e->w_slots > 1) && (e->loaded_blk[nxt_w_slot] != nxt_blk) && (i + 1 < nb || (nb % 2 == 0));
+        PrefetchArg pfn = { e, nxt_blk, nxt_w_slot, 0 };
         pthread_t thn;
         if (do_pf) pthread_create(&thn, NULL, prefetch_fn, &pfn);
 
@@ -1069,7 +1419,7 @@ static int deng_step_impl(
         if (!err && e->api.Execution_setBoostHint) e->api.Execution_setBoostHint(exe, 100);
         if (!err && e->api.Execution_setPreference) e->api.Execution_setPreference(exe, ANEURALNETWORKS_PREFER_SUSTAINED_SPEED);
         int idx = 0;
-        if (!err) err = e->api.Execution_setInputFromMemory(exe, idx++, NULL, e->xmem[cur_slot].mem, 0, x_bytes);
+        if (!err) err = e->api.Execution_setInputFromMemory(exe, idx++, NULL, e->xmem[x_in].mem, 0, x_bytes);
         if (!err) err = e->api.Execution_setInputFromMemory(exe, idx++, NULL, e->ctx_mem.mem, 0, e->ctx_mem.bytes);
         if (!err) err = e->api.Execution_setInputFromMemory(exe, idx++, NULL, e->cos_mem.mem, 0, rope_bytes);
         if (!err) err = e->api.Execution_setInputFromMemory(exe, idx++, NULL, e->sin_mem.mem, 0, rope_bytes);
@@ -1082,20 +1432,19 @@ static int deng_step_impl(
         for (int m = 0; m < 4 && !err; m++) {
             err = e->api.Execution_setInput(exe, idx++, NULL, nrm + m * DH, DH * 2);
         }
-        for (int w = 0; w < 13 && !err; w++) {
-            err = e->api.Execution_setInputFromMemory(exe, idx++, NULL, e->wmem[cur_slot][w].mem, 0, e->wmem[cur_slot][w].bytes);
+        for (int w = 0; w < n_w && !err; w++) {
+            err = e->api.Execution_setInputFromMemory(exe, idx++, NULL, e->wmem[w_slot][w].mem, 0, e->wmem[w_slot][w].bytes);
         }
         if (e->use_w8a16) {
-            const uint32_t wn_rows[13] = { 3 * D, D, D, 2 * D, D, D, D, D, D, D, D, D, D };
-            for (int w = 0; w < 13 && !err; w++) {
-                err = e->api.Execution_setInput(exe, idx++, NULL, e->wsc[cur_slot][w], (size_t)wn_rows[w] * 2);
+            for (int w = 0; w < n_w && !err; w++) {
+                err = e->api.Execution_setInput(exe, idx++, NULL, e->wsc[w_slot][w], (size_t)wn_rows[w] * 2);
             }
         }
         uint16_t lns_h = f2h((i < 2) ? 1.0f : 0.03125f);
         for (int m = 0; m < 3 && !err; m++) {
             err = e->api.Execution_setInput(exe, idx++, NULL, &lns_h, 2);
         }
-        if (!err) err = e->api.Execution_setOutputFromMemory(exe, 0, NULL, e->xmem[nxt_slot].mem, 0, x_bytes);
+        if (!err) err = e->api.Execution_setOutputFromMemory(exe, 0, NULL, e->xmem[x_out].mem, 0, x_bytes);
 
         double tm0 = now_ms();
         if (!err) err = e->api.Execution_compute(exe);
@@ -1106,6 +1455,9 @@ static int deng_step_impl(
         if (do_pf) { pthread_join(thn, NULL); if (!err && pfn.err) err = -2; }
         wait_ms += now_ms() - tw0;
 
+        if (!err && i == 0 && e->sanity) {
+            err = kd_check_first_block_f16("anima", 0, &e->xmem[x_out], 0, T, D, e->step_count == 0);
+        }
         if (!err) atomic_store(&e->done, i + 1);
         else LOGE("block %d failed rc=%d", i, err);
     }
@@ -1129,9 +1481,11 @@ static int deng_step_impl(
     if (T < maxT) memset(res + (size_t)T * 64, 0, (size_t)(maxT - T) * 64 * sizeof(float));
     double final_ms = now_ms() - tf0;
 
+    e->step_count++;
     LOGI("anima step (T=%d mask=%d): total %.2fs (mdla %.2fs = %.1f ms/blk, io_wait %.1f ms, embed %.1f ms, final %.1f ms) | avail=%lld MB rss=%lld MB",
          T, e->cur_mask, (now_ms() - ts0) / 1e3, mdla_ms / 1e3, mdla_ms / nb, wait_ms, embed_ms, final_ms,
          read_mem_avail_mb(), read_rss_mb());
+    if (e->lora) kd_anima_lora_log_step(e->lora, e->step_lora_ms, e->step_lora_blks, e->w_slots);
     return 0;
 }
 
@@ -1277,6 +1631,10 @@ done:
     return (*env)->NewStringUTF(env, out);
 }
 
+#define KD_VDEC_HAS_MDLA 1
 #include "kd_kte.inc"
 #include "kd_vdec.inc"
+#include "kd_vdec_mdla.inc"
 #include "kd_klein.inc"
+#include "kd_lbake.inc"
+#include "kd_dlora.inc"

@@ -10,13 +10,13 @@
     <string name="terms_english_only">"아래 조항은 영어로만 표시됩니다."</string>
     <string name="read_the_full_license_and">"라이선스·고지 전문 보기"</string>
     <string name="this_app">"이 앱"</string>
-    <string name="kroma_is_free_software_under">"Metheus-D는 GNU General Public License v3에 따라 배포되는 자유 소프트웨어입니다."</string>
+    <string name="kroma_is_free_software_under">"Metheus는 GNU General Public License v3에 따라 배포되는 자유 소프트웨어입니다."</string>
     <string name="models_and_components">"모델과 구성 요소"</string>
     <string name="krea_2_model_license">"Krea 2 모델 라이선스"</string>
     <string name="krea_ai_s_license_for">"Krea.ai가 정한 Krea 2 모델 라이선스입니다. 이 앱의 소스 코드가 아니라 모델에 적용됩니다."</string>
     <string name="anima_model_license">"Anima 모델 라이선스"</string>
     <string name="circlestone_labs_license_for_the">"CircleStone Labs가 정한 Anima 모델 라이선스입니다. 이 앱의 소스 코드가 아니라 모델에 적용됩니다."</string>
-    <string name="this_phone_s_chip_is">"이 폰의 칩(%1$s)은 지원하지 않습니다. Metheus는 Hexagon v73·v75·v79·v81 NPU가 들어간 Snapdragon에서 동작하며, 8 Gen 2·8s Gen 3·7+ Gen 3(v73), 8 Gen 3(v75), 8 Elite(v79), 8 Elite Gen 5·8 Gen 5(v81)가 해당됩니다. 엔진은 NPU 세대마다 따로 빌드합니다."</string>
+    <string name="this_phone_s_chip_is">"이 폰의 칩(%1$s)은 이 판에서 지원하지 않습니다. Snapdragon 폰은 Metheus 앱을 쓰세요."</string>
     <string name="send_the_log">"로그 보내기"</string>
     <string name="download_on_wi_fi_only">"와이파이에서만 받기"</string>
     <string name="free_storage">"남은 공간 %1$s"</string>
@@ -42,8 +42,10 @@
     <string name="frees_they_can_be_downloaded">"저장 공간이 %1$s 늘어납니다. 나중에 다시 받을 수 있습니다."</string>
     <string name="remove">"지우기"</string>
     <string name="pause">"일시중지"</string>
+    <string name="resume_download">"이어 받기"</string>
+    <string name="download_paused">"받기를 일시중지했습니다. 이어 받기를 누르면 멈춘 곳부터 받습니다."</string>
+    <string name="download_canceled">"받기를 취소했습니다."</string>
     <string name="not_enough_storage_to_download">"저장 공간이 부족합니다. 받을 용량은 %1$s이고 남은 공간은 %2$s입니다."</string>
-    <string name="about_min_left">" · 약 %1$s분 남음"</string>
     <string name="models_are_ready">"모델 준비 완료"</string>
     <string name="paused_press_again_to_resume">"일시중지됨. 다시 누르면 멈춘 곳부터 이어서 받습니다."</string>
     <string name="models">"모델 관리"</string>
@@ -65,12 +67,10 @@
     <string name="upscale_2">"×2 업스케일"</string>
     <string name="settings">"설정"</string>
     <string name="aspect_ratio">"비율"</string>
-    <string name="m_s">"%1$s분 %2$s초"</string>
-    <string name="s">"%1$s초"</string>
     <string name="stop">"중단"</string>
     <string name="battery_at_stopped_charge_the">"배터리가 %1$s%%여서 생성을 멈췄습니다. 충전한 뒤 다시 시작하세요."</string>
     <string name="picture">"%1$s/%2$s장 · "</string>
-    <string name="step_about_left">"스텝 %1$s/%2$s · %3$s%% · 약 %4$s 남음"</string>
+    <string name="step_about_left">"스텝 %1$s/%2$s · %3$s%% · %4$s"</string>
     <string name="stopped_nothing_saved_under_half">"중단됨. 절반도 진행되지 않아 저장하지 않았습니다."</string>
     <string name="decoding">"디코딩 중…"</string>
     <string name="done_in_seed">"완료 %1$s · 시드 %2$s"</string>
@@ -101,7 +101,7 @@
     <string name="ratio_not_available">"%1$s에서는 이 비율을 쓸 수 없습니다."</string>
     <string name="save">"저장"</string>
     <string name="save_n">"모두 저장 (%1$s)"</string>
-    <string name="saved_to_gallery">"Pictures/Metheus에 %1$s장 저장했습니다."</string>
+    <string name="saved_to_gallery">"Pictures/%2$s에 %1$s장 저장했습니다."</string>
     <string name="not_saved_yet">"아직 저장되지 않았습니다. 남기려면 저장을 누르세요."</string>
     <string name="picture_s_ready">"%1$s장 완성"</string>
     <string name="uninstall_deletes_models">"모델은 앱 안에 저장되며 Metheus를 삭제하면 모델도 함께 삭제됩니다."</string>
@@ -205,7 +205,7 @@
     <string name="large">"큼"</string>
     <string name="eraser">"지우개"</string>
     <string name="paint">"색칠"</string>
-    <string name="paint_over_what_to_redraw">"다시 만들 곳을 칠하세요."</string>
+    <string name="paint_over_what_to_redraw">"다시 만들 곳을 칠하세요. 두 손가락으로 확대할 수 있습니다."</string>
     <string name="clear">"지우기"</string>
     <string name="no_mask">"마스크 없음"</string>
     <string name="ui_preview_this_phone_cannot_run">"UI 미리보기: 이 폰에서는 모델을 돌릴 수 없어 이미지를 생성하지 않습니다."</string>
@@ -219,9 +219,8 @@
     <string name="decoding_the_audio">"오디오 디코딩 중"</string>
     <string name="yue_song_so_far">"%s 분량"</string>
     <string name="yue_elapsed">"%s 경과"</string>
-    <string name="yue_left">"남은 시간 약 %s"</string>
     <string name="yue_tokens">"%,d토큰"</string>
-    <string name="done_s_seed_d_saved_to_2" formatted="false">"완료 %s · 시드 %d · Music/Metheus에 저장됨"</string>
+    <string name="done_s_seed_d_saved_to_2" formatted="false">"완료 %s · 시드 %d · Music/%s에 저장됨"</string>
     <string name="translated_by_plamo_s" formatted="false">"PLaMo 번역: %s"</string>
     <string name="saved">"저장됨"</string>
     <string name="fit_to_screen">"화면에 맞추기"</string>
@@ -274,7 +273,7 @@
     <string name="could_not_get_it_ready_s" formatted="false">"준비하지 못했습니다: %s"</string>
     <string name="downloading_s_d_d_mb" formatted="false">"%s 내려받는 중: %d / %d MB"</string>
     <string name="bring_in_a_model">"모델 가져오기"</string>
-    <string name="an_anima_krea_2_moss_image">"Anima, Krea 2, MOSS-Image, FLUX.2 Klein을 미세조정한 .safetensors 모델을 폰에서 엔진용으로 변환합니다. 변환된 모델은 파일 크기만큼(Q8은 절반, Q4는 4분의 1) 공간을 차지하고, 온라인에서 받으면 변환이 끝날 때까지 받은 파일도 남아 있어 잠시 그 2배가 필요합니다. 텍스트 인코더와 VAE는 기본 것을 씁니다. 터보가 아닌 모델은 스텝을 더 늘리고(보통 20~30) 샘플러를 그 모델에 맞춰야 합니다."</string>
+    <string name="an_anima_krea_2_moss_image">"Anima, FLUX.2 Klein 4B을 미세조정한 .safetensors 모델을 폰에서 엔진용으로 변환합니다. 변환된 모델은 파일 크기만큼(Q8은 절반, Q4는 4분의 1) 공간을 차지하고, 온라인에서 받으면 변환이 끝날 때까지 받은 파일도 남아 있어 잠시 그 2배가 필요합니다. 텍스트 인코더와 VAE는 기본 것을 씁니다. 터보가 아닌 모델은 스텝을 더 늘리고(보통 20~30) 샘플러를 그 모델에 맞춰야 합니다."</string>
     <string name="import_a_model_file">"모델 파일 가져오기"</string>
     <string name="find_a_model_online">"온라인에서 모델 찾기"</string>
     <string name="as_they_run_nothing_written">"런타임 적용 (파일을 따로 만들지 않음)"</string>
@@ -286,7 +285,7 @@
     <string name="none_of_its_files_is_in" formatted="false">"변환기가 아직 읽지 못하는 형식뿐입니다: %s"</string>
     <string name="fp16_as_made">"fp16 (원본 품질)"</string>
     <string name="q8_half_the_size">"Q8 (용량 절반)"</string>
-    <string name="int8_half_the_size_faster">"INT8 (용량 절반, NPU에서 더 빠름)"</string>
+    <string name="int8_half_the_size_faster">"INT8 (용량 절반)"</string>
     <string name="int8_copy_of_a_downloaded_model">"받은 모델의 INT8 사본 만들기"</string>
     <string name="no_downloaded_fp16_model_to_convert">"INT8 사본을 만들 수 있는 fp16 모델(Anima, Krea 2, MOSS-Image, FLUX.2 Klein)이 없습니다."</string>
     <string name="q4_a_quarter_lower_quality">"Q4 (4분의 1, 품질 낮음)"</string>
@@ -302,7 +301,7 @@
     <string name="s_the_fine_tunes_need_its" formatted="false">"%s: 파인튠을 쓰려면 텍스트 인코더와 VAE가 필요합니다. 설정 → 모델 관리에서 %s를 받으세요(\"기본 모델 포함\"을 끄면 인코더·VAE만 받습니다)."</string>
     <string name="no_model_to_draw_with_bring">"생성할 모델이 없습니다. 파인튠을 가져오거나(확장 모드 → 모델 옆 톱니바퀴) 기본 모델을 다시 받으세요."</string>
     <string name="delete_an_imported_model">"가져온 모델 지우기"</string>
-    <string name="pick_what_to_save_save_button">"골라서 저장 (저장 버튼)"</string>
+    <string name="pick_what_to_save_save_button">"앱 안에 보관, 골라서 저장 (저장 버튼, 길게 누르면 위치 선택)"</string>
     <string name="save_every_picture_automatically">"모든 이미지 자동 저장"</string>
     <string name="saving_pictures">"이미지 저장 방식"</string>
     <string name="you_can_change_this_in_settings">"설정에서 바꿀 수 있습니다."</string>
@@ -324,7 +323,7 @@
     <string name="read_from_a_picture">"이미지에서 설정 불러오기"</string>
     <string name="save_the_current_one">"현재 설정 저장"</string>
     <string name="negative_prompt_used_when_cfg_1">"네거티브 프롬프트 (확장 설정에서 CFG를 1보다 크게 하면 적용)"</string>
-    <string name="this_model_samples_in_its_own">"해당 모델은 정해진 자체 방식으로 샘플링합니다(YuE2는 음악 모델 고유의 방식). 샘플러 설정은 타 모델에서 적용가능합니다."</string>
+    <string name="this_model_samples_in_its_own">"해당 모델은 정해진 자체 방식으로 샘플링합니다. 샘플러 설정은 타 모델에서 적용가능합니다."</string>
     <string name="these_apply_to_moss_image_turbo">"MOSS-Image에 적용됩니다. 'Turbo 8steps'와 'turbo 4steps'은 HaDeS 터보입니다(모델에 얹는 LoRA, Euler·shift 5·CFG 1 고정). 8스텝이 더 깔끔하고 4스텝은 두 배쯤 빠릅니다. 나머지는 공개된 원래 모델(SFT나 그 파인튠)을 그대로 돌리며, 보통 CFG 3, shift 5, 20~50스텝으로 사용합니다. CFG가 1보다 크면 스텝마다 모델을 두 번 계산합니다."</string>
     <string name="these_apply_to_krea_2_the">"Krea 2에 적용됩니다. 스케줄러의 'Krea Turbo'는 터보 모델을 증류할 때 쓴 스케줄입니다. Krea 2 Turbo는 이 스케줄에서 Euler, CFG 1로 증류되어 있어서, 다른 선택지는 터보가 아닌 Krea 2(raw)용이거나 시험용입니다. CFG가 1보다 크면 스텝마다 모델을 두 번 계산합니다."</string>
     <string name="these_apply_to_anima_a_turbo">"Anima에 적용됩니다. 터보 모델은 기본값(ER-SDE, simple)에 맞춰 증류돼 있어 바꾸면 대개 품질이 떨어집니다. 다른 선택지는 터보가 아닌 미세조정 모델용입니다."</string>
@@ -362,6 +361,25 @@
     <string name="tap_the_arrow_for_options">"항목의 ▾를 누르면 가중치 형식(FP16·INT8·Q4) 같은 세부 옵션이 나옵니다. 기본 모델 없이 VAE·인코더만 받고, 설정 → 확장 모드에서 파인튠만 받아 쓸 수도 있습니다."</string>
     <string name="waiting_for_the_npu">"NPU가 아직 열리지 않았습니다. %1$s초 뒤 다시 시도합니다…"</string>
     <string name="opt_auto_save">"갤러리에 자동 저장"</string>
+    <string name="opt_auto_translate">"생성할 때 프롬프트를 영어로 번역"</string>
+    <string name="start_mode_edit">"편집"</string>
+    <string name="include_edit_files" formatted="false">"편집 기능 포함(참조 이미지, +%s)"</string>
+    <string name="album">"앨범"</string>
+    <string name="model_version">"버전: "</string>
+    <string name="yue_steps_title">"소리 디퓨전 스텝(적을수록 빠름, 원래 32)"</string>
+    <string name="album_more">"더 보기"</string>
+    <string name="album_empty">"아직 그림이 없습니다. 저장한 그림이 여기에 모입니다."</string>
+    <string name="album_all">"전체"</string>
+    <string name="album_favorites">"즐겨찾기"</string>
+    <string name="album_model">"모델"</string>
+    <string name="album_delete_n">"%d장 삭제"</string>
+    <string name="album_share_n">"%d장 공유"</string>
+    <string name="album_category">"분류"</string>
+    <string name="album_note">"저장한 이미지(갤러리·앱 앨범). 길게 눌러 여러 장 선택."</string>
+    <string name="cat_none">"미분류"</string>
+    <string name="cat_real">"실사"</string>
+    <string name="cat_anime">"애니"</string>
+    <string name="cat_other">"기타"</string>
     <string name="opt_adult">"성인 콘텐츠 표시"</string>
     <string name="opt_extended">"확장 모드"</string>
     <string name="opt_diag">"진단 로그"</string>
@@ -404,4 +422,79 @@
     <string name="opt_light">"라이트 모드"</string>
     <string name="trial_anima_first">"이 칩은 시험 지원입니다. Anima부터 써 보세요. Anima가 안 되면 다른 모델도 되지 않습니다."</string>
     <string name="info_finetune_s" formatted="false">"파인튠: %s"</string>
+    <string name="reference_pictures_add_d" formatted="false">"참조 이미지(편집): %d장 · 눌러서 추가"</string>
+    <string name="up_to_3_references_remove_one">"참조 이미지는 최대 3장입니다. 빼려면 그림의 ✕를 누르세요"</string>
+    <string name="remove_this_reference">"이 참조 이미지 빼기"</string>
+    <string name="opt_battery_free">"백그라운드에서도 계속 실행(배터리 제한 없음)"</string>
+    <string name="battery_free_ask">"일부 폰은 배터리를 아끼려고 백그라운드 앱을 멈춰서, 여러 장 생성이나 긴 다운로드가 끊길 수 있습니다. Metheus를 배터리 제한 없이 실행하도록 허용할까요?"</string>
+    <string name="edit_whole">"결과 전체"</string>
+    <string name="edit_changed_only">"바뀐 곳만 합성"</string>
+    <string name="point_select">"점 눌러 선택"</string>
+    <string name="point_select_reading">"그림을 읽는 중…"</string>
+    <string name="point_select_hint">"물체를 누르면 마스크에 더해집니다. 지우개를 켜고 누르면 빠집니다."</string>
+    <string name="crop_free">"자유"</string>
+    <string name="crop_output">"출력 %1$s×%2$s"</string>
+    <string name="crop_hint">"틀 안을 끌면 움직이고, 모서리나 변을 끌면 크기가 바뀝니다."</string>
+    <string name="crop_this">"자르기"</string>
+    <string name="ext_ask_title">"확장 모드를 켤까요?"</string>
+    <string name="ext_ask_msg">"확장 모드를 켜면 샘플러·스케줄러·CFG·shift·네거티브 프롬프트, 미세조정 모델 가져오기(INT8 사본 포함), 온도 표시를 쓸 수 있습니다. 기본 모델은 증류 모델이라 일부 값이 고정되고, 미세조정 모델에서는 모두 조절됩니다. 나중에 설정에서 바꿀 수 있습니다."</string>
+    <string name="ext_ask_on">"켜기"</string>
+    <string name="ext_ask_later">"나중에"</string>
+    <string name="tune_fixed_hint">"이 모델의 기본값 · 눌러서 확장 모드"</string>
+    <string name="saved_to_file">"파일로 저장했습니다."</string>
+    <string name="save_failed">"저장하지 못했습니다."</string>
+    <string name="pictures_in_the_app">"앱 안에 보관된 이미지"</string>
+    <string name="pictures_saved_elsewhere">"저장한 이미지"</string>
+    <string name="pictures_not_saved">"아직 저장 안 한 이미지"</string>
+    <string name="opt_keep_pictures">"생성된 이미지를 앱 안에 보관 (끄면 앱을 다시 켤 때 사라짐)"</string>
+    <string name="keep_newest_pictures">"최근 이미지만 보관, 오래된 것부터 지워짐"</string>
+    <string name="saved_to_app_album">"앱 앨범에 %1$s장 저장했습니다."</string>
+    <string name="album_delete_private">"앱 앨범에서 %1$d장을 지울까요? 되돌릴 수 없습니다."</string>
+    <string name="album_private">"앨범을 휴대폰 갤러리에 안 보이게"</string>
+    <string name="album_private_note">"저장한 이미지가 갤러리가 아니라 Metheus 안에만 남습니다. Metheus를 지우면 같이 지워지니, 남길 것은 공유로 내보내세요."</string>
+    <string name="album_move_in">"갤러리에 있는 Metheus 이미지 %1$d장을 앱 앨범으로 옮길까요? 갤러리에서 지우기 전에 시스템이 한 번 더 묻습니다."</string>
+    <string name="album_move">"옮기기"</string>
+    <string name="trash_desc">"사진 삭제"</string>
+    <string name="trash_ask_title">"이 사진을 삭제할까요?"</string>
+    <string name="trash_saved_stays">"갤러리나 앨범에 저장한 사본은 남습니다."</string>
+    <string name="dont_ask_again">"다시 묻지 않기"</string>
+    <string name="picture_deleted">"사진을 삭제했습니다"</string>
+    <string name="album_cats_edit">"분류 편집"</string>
+    <string name="album_cats_note">"켠 분류는 \'전체\'에서 숨깁니다(그 분류 버튼으로는 보입니다). 최대 %1$d개, 기본 분류도 지울 수 있습니다."</string>
+    <string name="album_cat_new">"새 분류"</string>
+    <string name="album_cat_add">"추가"</string>
+    <string name="album_move_out">"앱 앨범에 있는 이미지 %1$d장을 휴대폰 갤러리로 돌려놓을까요?"</string>
+    <string name="album_move_back">"돌려놓기"</string>
+    <string name="album_keep_in_app">"앱에 그대로 두기"</string>
+    <string name="album_old_title">"이전 사진을 불러올까요?"</string>
+    <string name="album_old_msg">"이번 설치 전에 Metheus가 저장한 이미지(갤러리의 Pictures/%1$s)는 앨범에 안 보입니다. 사진 권한을 받지 않아서 이번 설치가 저장한 것만 볼 수 있기 때문입니다. 다음 화면에서 그 폴더 하나만 허용하면 모두 여기에 보입니다. 다른 폴더는 보지 않습니다."</string>
+    <string name="album_old_load">"불러오기"</string>
+    <string name="album_old_skip">"안 함"</string>
+    <string name="album_old_button">"이전 사진 불러오기"</string>
+    <string name="int8_from_low_bit">"INT8 · 파일의 약 두 배 크기, 화질은 파일 그대로"</string>
+    <string name="album_select_all">"전체 선택"</string>
+    <string name="album_move_in2">"갤러리에 있는 Metheus 이미지 %1$d장을 앱 앨범으로 옮길까요? 갤러리에서는 지워집니다(시스템이 한 번 묻고, 거절하면 아무것도 바뀌지 않습니다). 나중에 이 설정을 끄면 다시 갤러리로 돌려놓을 수 있습니다."</string>
+    <string name="album_not_now">"나중에"</string>
+    <string name="trash_saved_goes">"갤러리나 앨범에 저장한 사본도 함께 지워집니다."</string>
+    <string name="start_image_add">"+ 시작 이미지 넣기 (img2img)"</string>
+    <string name="start_image_change">"시작 이미지 바꾸기"</string>
+    <string name="start_image_remove">"시작 이미지 빼기"</string>
+    <string name="reference_add_none">"+ 참조 이미지 넣기 (편집, 최대 3장)"</string>
+    <string name="reference_add_more" formatted="false">"+ 참조 이미지 추가 (%d/3)"</string>
+    <string name="point_by_thing">"MobileSAM (AI)"</string>
+    <string name="point_by_colour">"비슷한 색"</string>
+    <string name="point_how_thing">"MobileSAM이 누른 물체를 윤곽째로 통째로 고릅니다."</string>
+    <string name="point_how_colour">"누른 곳과 이어진, 비슷한 색 영역을 고릅니다."</string>
+    <string name="point_no_sam">"비슷한 색으로 고릅니다 (MobileSAM 없음)."</string>
+    <string name="local_api">"로컬 이미지 API"</string>
+    <string name="local_api_on">"로컬 이미지 API 켜짐"</string>
+    <string name="opt_local_api">"로컬 이미지 API (SillyTavern)"</string>
+    <string name="opt_local_api_hint">"다른 앱이 http://127.0.0.1:%1$d 로 이미지를 요청합니다. SillyTavern: 이미지 생성, 소스 Stable Diffusion WebUI (AUTOMATIC1111), 이 주소. 요청에 따로 없으면 이 화면의 모델·LoRA·스텝으로 만듭니다."</string>
+    <string name="opt_local_api_lan">"같은 네트워크의 다른 기기도 허용"</string>
+    <string name="opt_local_api_port">"포트 (1024~65535, 기본 8081)"</string>
+    <string name="local_api_lan_warn">"같은 Wi-Fi에 있는 누구나 비밀번호 없이 이 폰에 이미지를 요청할 수 있게 됩니다. 믿을 수 있는 네트워크에서만 켜세요."</string>
+    <string name="fixed_prompt">"고정 프롬프트"</string>
+    <string name="fixed_prompt_hint">"이 모델에서만, 프롬프트 앞에 항상 붙습니다"</string>
+    <string name="negative_prompt">"네거티브 프롬프트"</string>
+    <string name="storage_unavailable">지금 휴대폰 저장 공간을 쓸 수 없습니다. 앱을 닫고 잠시 뒤 다시 열어 주세요.</string>
 </resources>

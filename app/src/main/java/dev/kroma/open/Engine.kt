@@ -36,6 +36,16 @@ class Engine private constructor(private var h: Long, private val isMdla: Boolea
             -8 -> "more than 4096 ranks in one layer: choose baking"
             else -> "the LoRAs could not be loaded ($code)"
         }
+        private fun dLoraError(code: Int) = when (code) {
+            -1 -> "the model's weights could not be read for the LoRA (-1)"
+            -3 -> "not enough memory for the LoRAs (-3)"
+            -4 -> "a LoRA's folder is missing (-4)"
+            -5 -> "this model's format takes no LoRA (-5)"
+            -6 -> "a LoRA's DoRA part cannot be read (-6)"
+            -7 -> "a LoRA does not fit this model (-7)"
+            -8 -> "a LoRA of a kind this engine does not read (-8)"
+            else -> "the LoRAs could not be loaded ($code)"
+        }
         /** Runs [step] while reporting each finished block to [onBlock] (polled: the engine counts, the DSP calls back to no one). */
         fun <T> withProgress(progress: () -> Int, blocks: Int, onBlock: (Int) -> Unit, step: () -> T): T {
             val poll = Thread {
@@ -81,13 +91,14 @@ class Engine private constructor(private var h: Long, private val isMdla: Boolea
             val a = arch(Chip.detect()) ?: return null
             if (a == "mdla") {
                 if (!DEngine.loaded || !File(dir, "embed.f16").exists()) return null
-                var wdir = ""
-                if (set != null && loaded) {
-                    val baked = bakeSet(dir, set, blocks, 0, log) ?: run { if (loraError == null) loraError = "the LoRAs could not be baked"; return null }
-                    wdir = baked; bakedNow = File(baked)
-                }
-                val h = DEngine.open(dir, wdir, blocks, tokens, ctxLen)
+                loraError = null
+                val h = DEngine.open(dir, "", blocks, tokens, ctxLen)
                 if (h == 0L) { log("  engine: MDLA open failed"); return null }
+                if (set != null) {
+                    val lr = DEngine.lora(h, set)
+                    if (lr < 0) { DEngine.close(h); loraError = dLoraError(lr); log("  engine: $loraError"); return null }
+                    log(if (lr > 0) "  engine: LoRAs as they run · $lr Linears" else "  engine: no LoRA for the blocks")
+                }
                 return Engine(h, isMdla = true)
             }
             if (!loaded || !File(dir, "embed.f16").exists()) return null
@@ -212,7 +223,7 @@ class Engine private constructor(private var h: Long, private val isMdla: Boolea
         }
         /** the VAE decoder's kept DSP session let go at the end of a run of pictures (kept, the DSP process lived as long as the app and
          *  filled up: SDXL's VAE failed with 0xe after Anima and SDXL in one app process) */
-        fun vdecDrop() { if (loaded) runCatching { nVdecDrop() } }
+        fun vdecDrop() { if (arch(Chip.detect()) == "mdla") DEngine.vdecDrop() else if (loaded) runCatching { nVdecDrop() } }
         @JvmStatic private external fun nVdecDrop()
         @JvmStatic private external fun nAbort(on: Int)
         @JvmStatic private external fun nK2Progress(h: Long): Int
@@ -223,9 +234,15 @@ class Engine private constructor(private var h: Long, private val isMdla: Boolea
             if (a == "mdla") {
                 if (!DEngine.loaded || !File(dir, "klein.txt").isFile || !File(dir, "weights_b0.f16").exists() || !File(dir, "params_b0.f32").exists()) return null
                 val nb = generateSequence(0) { it + 1 }.takeWhile { File(dir, "weights_b$it.f16").exists() }.count()
-                if (set != null) log("  engine: Klein LoRAs are not wired on Dimensity yet (running base weights)")
+                loraError = null
                 val h = DEngine.k2Open(dir, "", nb, tokens)
-                return if (h == 0L) null else K2(h, isMdla = true)
+                if (h == 0L) return null
+                if (set != null) {
+                    val lr = DEngine.k2Lora(h, set)
+                    if (lr < 0) { DEngine.k2Close(h); loraError = dLoraError(lr); log("  engine: $loraError"); return null }
+                    log(if (lr > 0) "  engine: LoRAs as they run · $lr Linears" else "  engine: no LoRA for the blocks")
+                }
+                return K2(h, isMdla = true)
             }
             if (!loaded || !File(dir, "weights_b0.f16").exists() || !File(dir, "params_b0.f32").exists()) return null
             val nb = generateSequence(0) { it + 1 }.takeWhile { File(dir, "weights_b$it.f16").exists() }.count()
@@ -238,7 +255,8 @@ class Engine private constructor(private var h: Long, private val isMdla: Boolea
             // with 5.9GB free); three big buffers and the scratch (3.1GB) ran. So all of it stays under 3.3GB.
             val scrMb = when {
                 File(dir, "zimg.txt").isFile -> (tokens.toLong() * (3840 * 5 + 10240) * 2) shr 20
-                else -> (tokens.toLong() * (6144 * 4 + 1536 * 2 + 16384 * 2) * 2) shr 20
+                // the engine's scratch per row (kengine.c nS: 6144*4 + 1536*2 + 16384) and its output rows (L x D fp16), as nK2Open counts them
+                else -> (tokens.toLong() * (6144 * 4 + 1536 * 2 + 16384 + 6144) * 2) shr 20
             }
             val dspRoom = if (blockMb <= 0) 0 else ((3300 - scrMb - 2 * blockMb) / blockMb).toInt().coerceAtLeast(0)
             val nres = if (blockMb <= 0) 0 else minOf(((availMb - 3500) / blockMb).toInt(), dspRoom).coerceIn(0, nb)
@@ -296,6 +314,9 @@ class Engine private constructor(private var h: Long, private val isMdla: Boolea
         @JvmStatic private external fun nK2StepRange(h: Long, seq: java.nio.FloatBuffer, tvec: java.nio.FloatBuffer?, cos: java.nio.FloatBuffer, sin: java.nio.FloatBuffer,
                                                       b0: Int, b1: Int, L: Int, ka: Int, kb: Int, ka2: Int, kb2: Int): Int
         @JvmStatic private external fun nK2Close(h: Long)
+        // Krea 2 edit: rows [0, split) take tvec (this step), rows [split, L) the reference pictures' tvec0 (time 0)
+        @JvmStatic private external fun nK2StepEdit(h: Long, seq: java.nio.FloatBuffer, tvec: java.nio.FloatBuffer, tvec0: java.nio.FloatBuffer,
+                                                    cos: java.nio.FloatBuffer, sin: java.nio.FloatBuffer, split: Int, ka: Int, kb: Int, ka2: Int, kb2: Int): Int
         /** MOSS-Image's text encoder (Qwen3.5-9B) on the DSP from the converted encoder's folder; null when it cannot open */
         fun openQte(dir: File): Qte? { val a = arch(Chip.detect()) ?: return null
             return if (!loaded || !File(dir, "qte_l0.w").exists()) null else dspRetry("text encoder") { nQteOpen(a, dir.absolutePath) }.takeIf { it != 0L }?.let { Qte(it) } }
@@ -331,7 +352,7 @@ class Engine private constructor(private var h: Long, private val isMdla: Boolea
             fun ramp(n: Int, first: Boolean, last: Boolean) = FloatArray(n) { i -> var a = 1f; val o = OV * 8f
                 if (!first) a = minOf(a, minOf(i + 0.5f, o) / o); if (!last) a = minOf(a, minOf(n - 1 - i + 0.5f, o) / o); a }
             val PH = 8 * H; val PW = 8 * W; val acc = FloatArray(3 * PH * PW); val sum = FloatArray(PH * PW); val tz = FloatArray(C * Th * Tw)
-            val ys = starts(H, Th); val xs = starts(W, Tw)
+            val ys = starts(H, Th); val xs = starts(W, Tw); val tV = System.currentTimeMillis()
             for (y0 in ys) for (x0 in xs) {
                 for (c in 0 until C) for (y in 0 until Th) System.arraycopy(z, (c * H + y0 + y) * W + x0, tz, (c * Th + y) * Tw, Tw)
                 val p = vdec(dir, tz, Th, Tw, times, qwen) ?: return null
@@ -339,6 +360,8 @@ class Engine private constructor(private var h: Long, private val isMdla: Boolea
                 for (y in 0 until 8 * Th) for (x in 0 until 8 * Tw) { val a = wy[y] * wx[x]; val v = p[y * 8 * Tw + x]; val i = (y0 * 8 + y) * PW + x0 * 8 + x
                     sum[i] += a; acc[3 * i] += a * ((v shr 16) and 255); acc[3 * i + 1] += a * ((v shr 8) and 255); acc[3 * i + 2] += a * (v and 255) }
             }
+            if (arch(Chip.detect()) == "mdla") { Logs.add("  vae ${ys.size * xs.size} tiles of ${8 * Tw}x${8 * Th} · ${System.currentTimeMillis() - tV} ms · " + (if (DEngine.vaeNpu) "NPU on" else "NPU off"))
+                DEngine.vaeLines(ys.size * xs.size).forEach { Logs.add("    $it") } }
             return IntArray(PH * PW) { i -> val s = sum[i]; (0xFF shl 24) or ((acc[3 * i] / s + 0.5f).toInt() shl 16) or ((acc[3 * i + 1] / s + 0.5f).toInt() shl 8) or (acc[3 * i + 2] / s + 0.5f).toInt() }
         }
         /** Real-ESRGAN on the DSP: rgb [3 x H x W] 0..1 -> [3 x 4H x 4W], from esr.w and esr.prm in [dir]; null where it can't run */
@@ -360,6 +383,30 @@ class Engine private constructor(private var h: Long, private val isMdla: Boolea
             return nXlGen(a, dir, ctx, y, z, lh, lw, steps, cfg, object : XlStep { override fun step(i: Int, n: Int) = step(i, n) })
         }
         fun xlVae(dir: String, z: FloatArray, lh: Int, lw: Int, rgb: FloatArray): Int { val a = arch(Chip.detect()) ?: return -1; return nXlVae(a, dir, z, lh, lw, rgb) }
+        /** [xlVae] at any size: whole up to [whole] px a side, else in overlapping tiles (16 latent cells, ramps), as [vdecAny] does; its
+         *  DSP address space is 100 MB + 1536 B a pixel, so 1408 x 1408 is the most in one piece. z [C x lh x lw] ->
+         *  rgb [3 x 8lh x 8lw] in -1..1; throws when the VAE stops */
+        fun xlVaeAny(dir: String, z: FloatArray, C: Int, lh: Int, lw: Int, whole: Int = 1280): FloatArray {
+            val PH = 8 * lh; val PW = 8 * lw
+            if (8 * maxOf(lh, lw) <= whole) { val rgb = FloatArray(3 * PH * PW); val e = xlVae(dir, z, lh, lw, rgb); require(e == 0) { "the VAE stopped (${why(e)})" }; return rgb }
+            val OV = 16; val T = whole / 8
+            fun tile(n: Int): Int { if (n <= T) return n; val k = (n - OV + T - OV - 1) / (T - OV); return minOf(T, ((n + (k - 1) * OV + k - 1) / k + 7) / 8 * 8) }
+            val Th = tile(lh); val Tw = tile(lw)
+            fun starts(n: Int, t: Int) = buildList { var p = 0; while (true) { if (p + t >= n) { add(n - t); break }; add(p); p += t - OV } }
+            fun ramp(n: Int, first: Boolean, last: Boolean) = FloatArray(n) { i -> var a = 1f; val o = OV * 8f
+                if (!first) a = minOf(a, minOf(i + 0.5f, o) / o); if (!last) a = minOf(a, minOf(n - 1 - i + 0.5f, o) / o); a }
+            val acc = FloatArray(3 * PH * PW); val sum = FloatArray(PH * PW); val tz = FloatArray(C * Th * Tw); val tr = FloatArray(3 * 64 * Th * Tw)
+            val tp = 64 * Th * Tw
+            for (y0 in starts(lh, Th)) for (x0 in starts(lw, Tw)) {
+                for (c in 0 until C) for (y in 0 until Th) System.arraycopy(z, (c * lh + y0 + y) * lw + x0, tz, (c * Th + y) * Tw, Tw)
+                val e = xlVae(dir, tz, Th, Tw, tr); require(e == 0) { "the VAE stopped (${why(e)})" }
+                val wy = ramp(8 * Th, y0 == 0, y0 + Th >= lh); val wx = ramp(8 * Tw, x0 == 0, x0 + Tw >= lw)
+                for (y in 0 until 8 * Th) for (x in 0 until 8 * Tw) { val a = wy[y] * wx[x]; val s = y * 8 * Tw + x; val i = (y0 * 8 + y) * PW + x0 * 8 + x
+                    sum[i] += a; for (ch in 0 until 3) acc[ch * PH * PW + i] += a * tr[ch * tp + s] }
+            }
+            for (ch in 0 until 3) for (i in 0 until PH * PW) acc[ch * PH * PW + i] /= sum[i]
+            return acc
+        }
         interface XlStep { fun step(i: Int, n: Int): Boolean }
         /** FLUX.2's VAE encoder on the DSP (fvenc.w in [dir]): rgb [3 x H x W] in -1..1, W a multiple of 256, H of 16 -> mean [32 x H/8 x W/8]; 0 when done */
         fun fvEnc(dir: String, rgb: FloatArray, H: Int, W: Int, mean: FloatArray): Int { if (!loaded) return -1; val a = arch(Chip.detect()) ?: return -1; return runCatching { nFvEnc(a, dir, rgb, H, W, mean) }.getOrDefault(-1) }
@@ -399,6 +446,9 @@ class Engine private constructor(private var h: Long, private val isMdla: Boolea
         @JvmStatic private external fun nNofp16Info(out: IntArray)
         @JvmStatic private external fun nKteOpen(arch: String, dir: String): Long
         @JvmStatic private external fun nKteEncode(h: Long, emb: String, ids: IntArray, out: FloatArray): Int
+        // Krea 2 edit: the encoder with pictures in the prompt (ids -1 where a vision row goes, in order), the 3 x T MRoPE
+        // positions (t, h, w rows) and the vision tower's DeepStack features [3 x nvis x 2560], added after layers 0..2
+        @JvmStatic private external fun nKteEncodeGrounded(h: Long, emb: String, ids: IntArray, vis: FloatArray?, pos: IntArray?, ds: FloatArray?, out: FloatArray): Int
         @JvmStatic private external fun nKteClose(h: Long)
         fun mossAux(f: File): MossAux? {
             if (arch(Chip.detect()) == "mdla") return DEngine.mossAux(f).takeIf { it != 0L }?.let { MossAux(it, isMdla = true) }
@@ -407,7 +457,57 @@ class Engine private constructor(private var h: Long, private val isMdla: Boolea
         @JvmStatic private external fun nMossAux(path: String): Long
         @JvmStatic private external fun nMossAuxClose(h: Long)
         @JvmStatic private external fun nMossLinear(h: Long, woff: Long, boff: Long, n: Int, k: Int, x: FloatArray, m: Int, out: FloatArray): Int
+        /** MOSS-Image's whole text refiner (proj + 2 blocks): the 11 Linears on the DSP, norms, RoPE and attention on 8 CPU threads.
+         *  Offsets into moss_aux.f16 (see moss.inc); [ph] the rows' RoPE phases [t x 64]. 0 = done, else the caller falls back to the CPU path */
+        fun mossRefine(aux: MossAux, hidden: FloatArray, t: Int, woffs: LongArray, boffs: LongArray, noffs: LongArray, ph: FloatArray?, out: FloatArray): Int {
+            val arch = arch(Chip.detect()) ?: return -100
+            return if (!loaded) -101 else runCatching { nMossRefine(arch, aux.handle, hidden, t, woffs, boffs, noffs, ph, out) }.getOrElse { -102 }
+        }
+        @JvmStatic private external fun nMossRefine(arch: String, aux: Long, hidden: FloatArray, t: Int, woffs: LongArray, boffs: LongArray, noffs: LongArray, ph: FloatArray?, out: FloatArray): Int
         @JvmStatic private external fun nK2Bake(base: String, lora: String, out: String, nb: Int, strength: Float): Int
+        @JvmStatic private external fun nK2Txt(arch: String, onnx: String, offs: LongArray, cond: FloatArray, s: Int,
+                                               loraA: Array<FloatArray?>?, loraB: Array<FloatArray?>?, out: FloatArray): Int
+        /** Krea 2 txtfusion + txtmlp on the DSP (FP16 / 8s INT8), returning false to fall back to ORT CPU. */
+        fun k2Txt(onnx: File, cond: FloatArray, s: Int, loraA: Array<FloatArray?>?, loraB: Array<FloatArray?>?, out: FloatArray): Boolean {
+            val a = arch(Chip.detect()) ?: return false
+            if (!loaded || !onnx.isFile) return false
+            val js = runCatching { org.json.JSONObject(Lang.res().assets.open("txt2_offsets.json").use { it.readBytes().toString(Charsets.UTF_8) }) }.getOrNull() ?: return false
+            if (js.optLong("size", -1L) != onnx.length()) return false
+            val p = js.optJSONObject("params") ?: return false
+            val keys = ArrayList<String>(54)
+            for (b in 0..3) {
+                val pref = if (b < 2) "txtfusion.layerwise_blocks.$b" else "txtfusion.refiner_blocks.${b - 2}"
+                keys += "$pref.prenorm.scale"; keys += "$pref.attn.wq.weight"; keys += "$pref.attn.wk.weight"
+                keys += "$pref.attn.wv.weight"; keys += "$pref.attn.gate.weight"; keys += "$pref.attn.qknorm.qnorm.scale"
+                keys += "$pref.attn.qknorm.knorm.scale"; keys += "$pref.attn.wo.weight"; keys += "$pref.postnorm.scale"
+                keys += "$pref.mlp.gate.weight"; keys += "$pref.mlp.up.weight"; keys += "$pref.mlp.down.weight"
+            }
+            keys += "txtfusion.projector.weight"; keys += "txtmlp.0.scale"
+            keys += "txtmlp.1.weight"; keys += "txtmlp.1.bias"; keys += "txtmlp.3.weight"; keys += "txtmlp.3.bias"
+            val offs = LongArray(54)
+            for (i in 0 until 54) {
+                val arr = p.optJSONArray(keys[i]) ?: return false
+                offs[i] = arr.getLong(0)
+            }
+            return nK2Txt(a, onnx.absolutePath, offs, cond, s, loraA, loraB, out) == 0
+        }
+        @JvmStatic private external fun nK2Vis(arch: String, onnx: String, pat: FloatArray, pos: FloatArray, rot: FloatArray,
+                                               n: Int, merged: FloatArray, ds: FloatArray): Int
+        /** Krea 2 Edit Qwen3-VL vision tower on the DSP (FP16 / 8s INT8), returning false to fall back to ORT CPU. */
+        fun k2Vis(onnx: File, pat: FloatArray, pos: FloatArray, rot: FloatArray, n: Int, merged: FloatArray, ds: FloatArray): Boolean {
+            val a = arch(Chip.detect()) ?: return false
+            if (!loaded || !onnx.isFile || n <= 0 || n % 4 != 0) return false
+            return nK2Vis(a, onnx.absolutePath, pat, pos, rot, n, merged, ds) == 0
+        }
+        @JvmStatic private external fun nStepProf(out: DoubleArray)
+    }
+
+    class OpProf {
+        private val sum = DoubleArray(8); private var count = 0
+        fun add(inc: Int = 1) { if (!loaded) return; val p = DoubleArray(8); nStepProf(p); if (p[0] > 0.0) { for (i in 0..7) sum[i] += p[i]; count += inc } }
+        fun line(): String? = if (count <= 0) null else
+            "  dsp op avg/step: lin %.2fs · attn %.2fs (tr %.2f sm %.2f) · hvx %.2fs · wait dma %.2f post %.2fs".format(
+                sum[1] / count, sum[2] / count, sum[6] / count, sum[7] / count, sum[3] / count, sum[4] / count, sum[5] / count)
     }
 
     /** MOSS-Image's text encoder: token ids -> the last hidden state [T x 4096]; [layers] gets the layers done (0..32) while it runs */
@@ -426,6 +526,13 @@ class Engine private constructor(private var h: Long, private val isMdla: Boolea
             val out = FloatArray(outputs * ids.size * d)
             val r = if (isMdla) DEngine.kteEncode(h, emb.absolutePath, ids, out) else nKteEncode(h, emb.absolutePath, ids, out)
             if (r != 0) error("text encoder failed ($r)"); return out
+        }
+        /** with pictures: [ids] has -1 for each vision row (vis.size / 2560 of them), [pos] the 3 x ids.size MRoPE positions,
+         *  [ds] the DeepStack features [3 x nvis x 2560] */
+        fun encodeGrounded(emb: File, ids: IntArray, vis: FloatArray, pos: IntArray, ds: FloatArray, outputs: Int = 12, d: Int = 2560): FloatArray {
+            val out = FloatArray(outputs * ids.size * d)
+            val r = nKteEncodeGrounded(h, emb.absolutePath, ids, vis, pos, ds, out)
+            if (r != 0) error("text encoder (with pictures) failed ($r)"); return out
         }
         override fun close() { if (h != 0L) { if (isMdla) DEngine.kteClose(h) else nKteClose(h); h = 0L } }
     }
@@ -461,6 +568,13 @@ class Engine private constructor(private var h: Long, private val isMdla: Boolea
             val e = nK2StepRange(h, seq, tvec, cos, sin, b0, b1, L, ka, kb, ka2, kb2)
             if (e == -99) throw InterruptedException("stopped after a block")
             if (e != 0) error("engine stepRange failed: ${Engine.why(e)}")
+        }
+        /** an edit step: [tvec0] (time 0) for the reference rows from [split] on; split = text rows + target rows, even */
+        fun stepEdit(seq: java.nio.FloatBuffer, tvec: java.nio.FloatBuffer, tvec0: java.nio.FloatBuffer, cos: java.nio.FloatBuffer, sin: java.nio.FloatBuffer,
+                     split: Int, ka: Int, kb: Int, ka2: Int, kb2: Int) {
+            val e = nK2StepEdit(h, seq, tvec, tvec0, cos, sin, split, ka, kb, ka2, kb2)
+            if (e == -99) throw InterruptedException("stopped after a block")
+            if (e != 0) error("engine edit step failed: ${Engine.why(e)}")
         }
         override fun close() { if (h != 0L) { if (isMdla) DEngine.k2Close(h) else nK2Close(h); h = 0L } }
         fun progress() = if (h != 0L) (if (isMdla) DEngine.k2Progress(h) else nK2Progress(h)) else 0

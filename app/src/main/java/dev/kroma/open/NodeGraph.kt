@@ -208,7 +208,7 @@ class GraphView(ctx: Context, var g: Graph.G, private val dp: Float, private val
     private fun outPt(n: Graph.Node, i: Int) = box(n).let { b -> b.right to b.top + (HEAD + ROW * i + ROW / 2) * zs }
     /** the node's values in short, under its ports */
     private fun summary(n: Graph.Node): List<String> = when (n.kind) {
-        "model" -> listOf((ModelKind.of(n.p["model"]) ?: ModelKind.ANIMA).full + ((n.p["custom"] ?: "").takeIf { it.isNotEmpty() }?.let { " · $it" } ?: ""))
+        "model" -> listOf((ModelKind.of(n.p["model"]) ?: ModelKind.KREA).full + ((n.p["custom"] ?: "").takeIf { it.isNotEmpty() }?.let { " · $it" } ?: ""))
         "lora" -> listOf((n.p["name"] ?: "").ifEmpty { "—" } + " · " + strengthOf(n.p["strength"]?.toIntOrNull() ?: 100))
         "prompt", "negative" -> listOf((n.p["text"] ?: "").ifEmpty { "—" }.replace('\n', ' '))
         "size", "vaeenc" -> listOf("${n.p["w"]}×${n.p["h"]}")

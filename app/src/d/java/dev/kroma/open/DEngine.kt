@@ -20,6 +20,8 @@ object DEngine {
              kvalid: Int, mods: FloatArray, fmod: FloatArray, res: FloatArray): Int =
         nStep(h, patches, ctx, cos, sin, kvalid, mods, fmod, res)
 
+    /** the LoRA set ([LoraSet]) added to the weights as each block is read; the Linears it changes, or a negative code */
+    fun lora(h: Long, set: File): Int = if (h == 0L || !loaded) -4 else nLora(h, set.absolutePath)
     fun progress(h: Long): Int = if (h != 0L) nProgress(h) else 0
     fun close(h: Long) { if (h != 0L) nClose(h) }
     fun abort(v: Int) { if (loaded) nAbort(v) }
@@ -30,6 +32,17 @@ object DEngine {
 
     fun vdec(dir: File, z: FloatArray, H: Int, W: Int, qwen: Boolean, px: IntArray): Int =
         if (!loaded || !File(dir, "vdec.w").isFile) -1 else nVdec(dir.absolutePath, z, H, W, if (qwen) 1 else 0, px)
+
+    /** the VAE decoder on the MDLA (its own fallback is the CPU) or on the CPU only; read by the library at every tile */
+    var vaeNpu = true
+        set(v) { field = v; runCatching { android.system.Os.setenv("KD_VAE_MDLA", if (v) "1" else "0", true) } }
+    /** the VAE's graphs and buffers let go (kept between a picture's tiles, and until the next model opens) */
+    fun vdecDrop() { if (loaded) runCatching { nVdecDrop() } }
+    /** what the library said about the last [n] tiles: where they ran, the time, the compile, why it fell back */
+    fun vaeLines(n: Int): List<String> = runCatching {
+        val p = Runtime.getRuntime().exec(arrayOf("logcat", "-d", "-t", "600", "--pid=${android.os.Process.myPid()}"))
+        val l = p.inputStream.bufferedReader().readLines().filter { "vae mdla" in it || "vae cpu" in it || "vae verify" in it }.let { l -> l.takeLast(n + l.takeLast(n + 1).count { "vae verify" in it }) }.map { it.substring(it.indexOf("vae ")) }
+        p.waitFor(); l }.getOrDefault(emptyList())
 
     fun direct(bytes: Long): java.nio.ByteBuffer =
         (if (loaded) nDirect(bytes) else null)?.order(java.nio.ByteOrder.nativeOrder()) ?: throw OutOfMemoryError("native $bytes")
@@ -44,6 +57,7 @@ object DEngine {
         if (!loaded || !File(dir, "klein.txt").isFile) 0L else nK2Open(dir.absolutePath, wdir, nb, tokens)
     fun k2Step(h: Long, seq: java.nio.FloatBuffer, tvec: java.nio.FloatBuffer, cos: java.nio.FloatBuffer, sin: java.nio.FloatBuffer,
                ka: Int, kb: Int, ka2: Int, kb2: Int): Int = nK2Step(h, seq, tvec, cos, sin, ka, kb, ka2, kb2)
+    fun k2Lora(h: Long, set: File): Int = if (h == 0L || !loaded) -4 else nK2Lora(h, set.absolutePath)
     fun k2Progress(h: Long): Int = if (h != 0L) nK2Progress(h) else 0
     fun k2Close(h: Long) { if (h != 0L) nK2Close(h) }
 
@@ -51,6 +65,7 @@ object DEngine {
     @JvmStatic private external fun nOpen(dir: String, wdir: String, nb: Int, tokens: Int, ctx: Int): Long
     @JvmStatic private external fun nStep(h: Long, patches: FloatArray, ctx: FloatArray, cos: FloatArray, sin: FloatArray,
                                           kvalid: Int, mods: FloatArray, fmod: FloatArray, res: FloatArray): Int
+    @JvmStatic private external fun nLora(h: Long, set: String): Int
     @JvmStatic private external fun nProgress(h: Long): Int
     @JvmStatic private external fun nClose(h: Long)
     @JvmStatic private external fun nAbort(v: Int)
@@ -58,6 +73,7 @@ object DEngine {
     @JvmStatic private external fun nKteEncode(h: Long, emb: String, ids: IntArray, out: FloatArray): Int
     @JvmStatic private external fun nKteClose(h: Long)
     @JvmStatic private external fun nVdec(dir: String, z: FloatArray, H: Int, W: Int, qw: Int, px: IntArray): Int
+    @JvmStatic private external fun nVdecDrop()
     @JvmStatic private external fun nDirect(bytes: Long): java.nio.ByteBuffer?
     @JvmStatic private external fun nFreeDirect(b: java.nio.ByteBuffer)
     @JvmStatic private external fun nMossAux(path: String): Long
@@ -66,6 +82,7 @@ object DEngine {
     @JvmStatic private external fun nK2Open(dir: String, wdir: String, nb: Int, tokens: Int): Long
     @JvmStatic private external fun nK2Step(h: Long, seq: java.nio.FloatBuffer, tvec: java.nio.FloatBuffer, cos: java.nio.FloatBuffer, sin: java.nio.FloatBuffer,
                                             ka: Int, kb: Int, ka2: Int, kb2: Int): Int
+    @JvmStatic private external fun nK2Lora(h: Long, set: String): Int
     @JvmStatic private external fun nK2Progress(h: Long): Int
     @JvmStatic private external fun nK2Close(h: Long)
 }

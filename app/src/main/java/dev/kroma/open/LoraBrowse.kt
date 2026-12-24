@@ -64,7 +64,7 @@ object LoraBrowse {
 
     /** the sampler names sites write, as the app's */
     private fun sampler(s: String) = when (s.trim().lowercase().replace(' ', '_')) {
-        "er_sde", "er-sde" -> "er_sde"; "euler" -> "euler"; else -> null }      // the samplers this app has; others: the model's default
+        "er_sde", "er-sde" -> "er_sde"; "dpm++_2m_sde", "dpmpp_2m_sde" -> "dpmpp_2m_sde"; "res_multistep" -> "res_multistep"; "unipc", "uni_pc" -> "uni_pc"; "euler_a", "euler_ancestral" -> "euler_ancestral"; "euler" -> "euler"; "dpm++_2m", "dpmpp_2m" -> "dpmpp_2m"; else -> null }
     /** the most used sampler and scheduler, and the median CFG and steps, of a version's sample pictures (their generation data);
      *  what they leave out is the [model]'s own default (a distilled Klein must not get Anima's CFG 4 and 28 steps) */
     fun metaDefaults(v: JSONObject, model: String): Advanced.Defaults? {
@@ -78,14 +78,14 @@ object LoraBrowse {
         val cfg = med(metas.mapNotNull { it.optDouble("cfgScale").takeIf { c -> !c.isNaN() && c > 0 } })
         val steps = med(metas.mapNotNull { it.optInt("steps").takeIf { s -> s > 0 }?.toDouble() })
         if (smp == null && cfg == null && steps == null) return null
-        val b = if (model == "klein") Advanced.KLEIN_TURBO else Advanced.BASE
+        val b = when (model) { "klein", "klein9" -> Advanced.KLEIN_TURBO; "moss" -> Advanced.MOSS_TURBO; "krea" -> Advanced.KREA_TURBO; "sdxl" -> Advanced.SDXL_DEFAULT; "zimage" -> Advanced.ZIMAGE_TURBO; else -> Advanced.BASE }
         return Advanced.Defaults(smp ?: b.sampler, sch ?: b.scheduler, b.shift, (cfg ?: b.cfg.toDouble()).toFloat(), (steps ?: b.steps.toDouble()).toInt())
     }
 
     /** The site's sort names, in the order of the chips on screen. */
     val SORTS = listOf("Most Downloaded", "Highest Rated", "Newest")
     /** The site's name for each of the app's models. */
-    private val BASE = mapOf("anima" to "Anima", "klein" to "Flux.2 Klein 4B")
+    private val BASE = mapOf("anima" to "Anima", "krea" to "Krea 2", "sdxl" to "SDXL 1.0", "moss" to "MOSS Image", "klein" to "Flux.2 Klein 4B", "klein9" to "Flux.2 Klein 9B", "zimage" to "ZImageTurbo")
     // a LoRA of the ranks these models use is a few hundred MB at most; the site also lists whole merged models as "LoRA"
     const val MAX_MB = 1024
     /** a whole model: Anima ~4 GB, Krea 2 ~25 GB in bf16 (an fp32 file is twice that) */
@@ -267,8 +267,9 @@ object LoraBrowse {
 
     // ---------------------------------------------------------------- Hugging Face: public, ungated repositories only
     /** the base models whose fine-tunes (models) or adapters (LoRAs) the Hub tags with base_model:<relation>:<id> */
-    private val HF_BASE = mapOf("anima" to listOf("circlestone-labs/Anima"),
-        "klein" to listOf("black-forest-labs/FLUX.2-klein-4B", "black-forest-labs/FLUX.2-klein-base-4B"))
+    private val HF_BASE = mapOf("anima" to listOf("circlestone-labs/Anima"), "krea" to listOf("krea/Krea-2-Turbo", "krea/Krea-2-Raw"), "moss" to listOf("OpenMOSS-Team/MOSS-Image-SFT", "OpenMOSS-Team/MOSS-Image-Base"), "klein" to listOf("black-forest-labs/FLUX.2-klein-4B", "black-forest-labs/FLUX.2-klein-base-4B"),
+        "klein9" to listOf("black-forest-labs/FLUX.2-klein-9B", "black-forest-labs/FLUX.2-klein-base-9B"),
+        "sdxl" to listOf("stabilityai/stable-diffusion-xl-base-1.0"), "zimage" to listOf("Tongyi-MAI/Z-Image-Turbo"))
     /** repositories of forms the phone cannot convert (Apple MLX, TFLite / LiteRT, ONNX, Core ML, OpenVINO, TensorRT, packed 4-bit) */
     private val NOT_HERE = Regex("mlx|mflux|tflite|litert|onnx|coreml|openvino|tensorrt|nunchaku|svdq|(?<![a-z])(awq|gptq|bnb|nf4)(?![a-z])", RegexOption.IGNORE_CASE)
     private val HF_SORT = listOf("downloads", "likes", "lastModified")

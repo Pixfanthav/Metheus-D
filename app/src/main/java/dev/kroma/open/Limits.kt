@@ -1,0 +1,13 @@
+package dev.kroma.open
+
+/** What this edition's engine cannot do, in one place: the Dimensity engine runs LoRAs as it goes (no baked copy) and has no VAE encoder.
+ *  The screen hides these, and every other way in (presets, settings read from a picture, the local API, what an older version kept) is
+ *  stopped here too. */
+internal object Limits {
+    const val LORA = true
+    /** a LoRA baked into a copy of the weights: not here, so the choice is not shown */
+    const val LORA_BAKE = false
+    /** the image models it runs; a file of another one is refused before it is converted */
+    val MODELS = setOf("anima", "klein")
+    const val SIDE = 1024
+}

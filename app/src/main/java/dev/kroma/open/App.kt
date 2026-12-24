@@ -104,39 +104,50 @@ enum class Chip(val tag: String, val arch: String, val socs: Map<String, String>
     // 8s Gen 3 (SM8635) and 7+ Gen 3 (SM7675) are v73 by number with less VTCM: listed as [SMALL73] below (Anima only).
     // 8s Gen 3 has no working fp16 HMX either (its log: fp16 tile error 100%): INT8 only, like 8s Gen 4 ([noFp16]), and offered the
     // same models as a trial; with its 4 MB of VTCM, a part laid out for 8 MB says so and stops.
-    // 8s Gen 4 (SM8735) has 8 MB VTCM and no fp16 HMX: engine auto-switches to pure int8 HMX (NOFP16), all v73 models offered (unconfirmed/beta).
-    GEN2("8gen2", "v73", linkedMapOf("SM8550" to "Snapdragon 8 Gen 2", "SM8735" to "Snapdragon 8s Gen 4"), setOf("SM8550")),
+    // 8s Gen 4 (SM8735): 4 MB VTCM and the INT8-only path; no longer beta from 0.11.3.
+    GEN2("8gen2", "v73", linkedMapOf("SM8550" to "Snapdragon 8 Gen 2", "SM8735" to "Snapdragon 8s Gen 4"), setOf("SM8550", "SM8735")),   // 8s Gen 4 out of beta (0.11.3)
     GEN3("8gen3", "v75", linkedMapOf("SM8650" to "Snapdragon 8 Gen 3"), setOf("SM8650")),
     ELITE("8elite", "v79", linkedMapOf("SM8750" to "Snapdragon 8 Elite"), setOf("SM8750")),
     // 8 Gen 5 (SM8845): the same v81 NPU (HMX 1, HVX 8, fp16) with half the scalar units; its VTCM is not in Qualcomm's brief.
     // Elite Gen 5's downloads and engine, untried (shown as beta): a VTCM under 8 MB shows in the diagnosis and the log
     ELITE5("8elite_gen5", "v81", linkedMapOf("SM8850" to "Snapdragon 8 Elite Gen 5", "SM8845" to "Snapdragon 8 Gen 5"), setOf("SM8850")),
-    // the cut-down v73s (8s Gen 3, 7+ Gen 3): 8 Gen 2's downloads and engine, Anima only and untried: the engine asks
+    // 7 Gen 4 (SM7750, 0.11.3): v73 with no fp16 HTP in Qualcomm's own device list (htp-supports-fp16 false), VTCM not published:
+    // INT8 only like 8s Gen 4 and Anima only like 7+ Gen 3 until a log shows more (GitHub issue #2).
+    // the cut-down v73s (8s Gen 3, 7+ Gen 3, 7 Gen 4): 8 Gen 2's downloads and engine, Anima only and untried: the engine asks
     // for 4 MB of VTCM where the chip has less than 8 and sizes the blocks' tiles to it; whatever is laid out for 8 MB says so and stops.
-    SMALL73("8gen2", "v73", linkedMapOf("SM8635" to "Snapdragon 8s Gen 3", "SM7675" to "Snapdragon 7+ Gen 3"), emptySet()),
+    SMALL73("8gen2", "v73", linkedMapOf("SM8635" to "Snapdragon 8s Gen 3", "SM7675" to "Snapdragon 7+ Gen 3",
+        "SM7750" to "Snapdragon 7 Gen 4"), setOf("SM8635")),   // 8s Gen 3 out of beta (0.11.3); 7+ Gen 3 and 7 Gen 4 still trial
     /** MediaTek Dimensity flagships: the MDLA in fp16 through the device's own NeuronAdapter (opened at run time). */
     DIMENSITY("dimensity", "mdla", linkedMapOf("MT6989" to "Dimensity 9300 / 9300+", "MT6991" to "Dimensity 9400 / 9400+", "MT6993" to "Dimensity 9500"), setOf("MT6989", "MT6991", "MT6993"));
 
-    /** a chip on which only Anima is offered, as a trial ([SMALL73]): 7+ Gen 3. */
-    val animaOnly get() = (this == SMALL73 && soc != "SM8635")
-    /** no working fp16 HMX (8s Gen 4, 8s Gen 3: the engine runs INT8 only), so INT8 weights are the default */
-    val noFp16 get() = soc == "SM8735" || soc == "SM8635"
+    /** a chip on which only Anima is offered, as a trial ([SMALL73]): 7+ Gen 3, 7 Gen 4. 8s Gen 3 is offered what 8s Gen 4 is ([noFp16]) */
+    val animaOnly get() = this == SMALL73 && soc != "SM8635"
+    /** the INT8-only path (8s Gen 4, 8s Gen 3, 7 Gen 4), so INT8 weights are the default */
+    val noFp16 get() = soc == "SM8735" || soc == "SM8635" || soc == "SM7750"
+    /** 4 MB of VTCM instead of 8 (the cut-down v73s and 8s Gen 4): the INT8 attention, which has no slab fallback, holds at most about
+     *  8,800 rows there, so the larger sizes stop at 1408 x 1408 */
+    val smallVtcm get() = this == SMALL73 || soc == "SM8735"
 
     /** the NPU's name, the same for every SoC of the generation */
     val npu get() = when (arch) { "mdla" -> "MediaTek APU (MDLA)"; else -> "Hexagon $arch" }
     /** this phone's SoC (or the generation's first) */
-    val soc get() = socs.keys.firstOrNull { Build.SOC_MODEL.uppercase().startsWith(it) } ?: socs.keys.first()
+    val soc get() = Build.SOC_MODEL.uppercase().let { m -> socs.keys.firstOrNull { m.startsWith(it) } ?: if (this == DIMENSITY && trial) m else socs.keys.first() }
     /** this phone's Snapdragon by name, with its NPU */
-    val title get() = socs[soc]!!
+    val title get() = socs[soc] ?: trialName() ?: soc
     /** run on this SoC already (else: same NPU generation, unconfirmed) */
     val isTested get() = soc in tested
 
     companion object {
+        /** Dimensity chips nobody ran this on yet: not offered; a debug build has a button that tries (unsupported()) */
+        private val TRIAL = linkedMapOf("MT6897" to "Dimensity 8300 / 8350", "MT6899" to "Dimensity 8400 / 8450", "MT6985" to "Dimensity 9200 / 9200+")
+        @Volatile var trial = false
+        fun trialName(): String? { val m = Build.SOC_MODEL.uppercase()
+            if (!BuildConfig.DEBUG || DIMENSITY.socs.keys.any { m.startsWith(it) }) return null
+            return TRIAL.entries.firstOrNull { m.startsWith(it.key) }?.value ?: if (m.startsWith("MT68") || m.startsWith("MT69")) "MediaTek $m" else null }
         /** null = not a supported chip (the app cannot run here). */
         fun detect(): Chip? = Build.SOC_MODEL.uppercase().let { m ->
-            entries.firstOrNull { c ->
-                c.socs.keys.any { m.startsWith(it) }
-            }
+            // this edition's own chips only: the APK has no Hexagon library, a Snapdragon phone would download the models and then fail
+            DIMENSITY.takeIf { c -> c.socs.keys.any { m.startsWith(it) } || trial && trialName() != null }
         }
         /** Snapdragons known not to run yet, by SoC: the name, for saying why instead of "unsupported" alone */
         val CUT = linkedMapOf<String, String>()    // were 8s Gen 3 / 8s Gen 4 / 7+ Gen 3, now SMALL73 (Anima only, a trial)

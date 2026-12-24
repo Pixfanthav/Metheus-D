@@ -8,6 +8,7 @@ class SizeLockTest {
     /** the app's ratio presets (MainActivity.RATIOS) */
     private val presets = listOf(1024 to 1024, 832 to 1216, 1216 to 832, 896 to 1152, 1152 to 896, 768 to 1344, 1344 to 768)
     private val caps = listOf(1024.0 * 1024, 1024.0 * 1536, 2048.0 * 2048)
+    private fun sdxlFits(s: Pair<Int, Int>) = sdxlFit(s) == s
 
     @Test fun everySizeKeepsTheRulesAndTheRatio() {
         for (p in presets) for (cap in caps) {
@@ -29,6 +30,14 @@ class SizeLockTest {
             val list = SizeLock.sizes(p.first.toDouble() / p.second, 2048.0 * 2048, p)
             assertTrue("$p missing from $list", p in list)
             assertEquals(p, list[SizeLock.nearest(list, p)])
+        }
+    }
+
+    @Test fun sdxlSizesAllPassItsOwnRule() {
+        for (p in presets) {
+            val list = SizeLock.sizes(p.first.toDouble() / p.second, 1024.0 * 1536, sdxlFit(p), ::sdxlFits)
+            assertTrue(list.isNotEmpty())
+            list.forEach { assertTrue("$it", sdxlFits(it)) }
         }
     }
 }

@@ -49,10 +49,11 @@ object ModelSrc {
     /** why a file is not offered, for the list */
     fun why(fmt: String) = if (readable(fmt)) "" else tr(R.string.not_readable_yet)
 
-    /** the convert formats worth offering for a source: nothing finer than the source itself (a Q8_0 file as fp16 is the same
-     *  weights at twice the size) */
+    /** the convert formats worth offering for a source: no fp16 from a quantized one (a Q8_0 file as fp16 is the same weights at
+     *  twice the size). A file under 8 bits may still go to INT8: no finer than the file, but the engine's fastest path */
+    fun lowBit(fmt: String) = fmt.startsWith("q2") || fmt.startsWith("q3") || fmt.startsWith("q4") || fmt.startsWith("iq4")
     fun outs(fmt: String) = when {
-        fmt.startsWith("q2") || fmt.startsWith("q3") || fmt.startsWith("q4") || fmt.startsWith("iq4") -> listOf("q4")
+        lowBit(fmt) -> listOf("i8", "q4")
         fmt.startsWith("q5") || fmt.startsWith("q6") || fmt.startsWith("q8") -> listOf("i8", "q4")
         else -> listOf("f16", "i8", "q4")
     }   // INT8 took Q8's place (0.11.0)

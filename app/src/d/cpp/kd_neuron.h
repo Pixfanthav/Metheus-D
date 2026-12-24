@@ -11,6 +11,7 @@
 #include <dlfcn.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
 
 typedef struct {
@@ -175,18 +176,22 @@ static int neuron_api_load(NeuronAPI *api) {
             }
         }
     }
-    strcpy(api->mdla_tag, "mdla");
+    snprintf(api->mdla_tag, sizeof(api->mdla_tag), "mdla_n%u_%u", api->version.major, api->version.minor);
     if (api->mdla && api->Device_getDescription) {
         const char *desc = NULL;
         if (api->Device_getDescription(api->mdla, &desc) == 0 && desc && desc[0]) {
             api->mdla_desc = desc;
+            char tmp[32];
             size_t n = 0;
-            for (const char *p = desc; *p && n + 1 < sizeof(api->mdla_tag); p++) {
+            for (const char *p = desc; *p && n + 1 < sizeof(tmp); p++) {
                 char c = *p;
                 if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
-                if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) api->mdla_tag[n++] = c;
+                if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) tmp[n++] = c;
             }
-            if (n > 0) api->mdla_tag[n] = '\0';
+            if (n > 0) {
+                tmp[n] = '\0';
+                memcpy(api->mdla_tag, tmp, n + 1);
+            }
         }
     }
     return 0;

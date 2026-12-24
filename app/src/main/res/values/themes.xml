@@ -22,9 +22,6 @@
         <item name="android:statusBarColor">@color/kroma_bg_light</item>
         <item name="android:navigationBarColor">@color/kroma_bg_light</item>
     </style>
-    <!-- the other palettes (Look.palettes): only the accent changes; each takes its parent's dark or light look -->
-    <style name="Kroma.Ice"><item name="android:colorAccent">#A6D8F7</item></style>
-    <style name="Kroma.Light.Ice"><item name="android:colorAccent">#4FA6DA</item></style>
     <style name="Kroma.D"><item name="android:colorAccent">#FFCC3D</item></style>
     <style name="Kroma.Light.D"><item name="android:colorAccent">#FFCC3D</item></style>
 </resources>

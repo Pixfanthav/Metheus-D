@@ -10,13 +10,13 @@
     <string name="terms_english_only">"以下の条項は英語でのみ表示します。"</string>
     <string name="read_the_full_license_and">"ライセンスと告知の全文を読む"</string>
     <string name="this_app">"このアプリ"</string>
-    <string name="kroma_is_free_software_under">"Metheus-D は GNU General Public License v3 のもとで公開されているフリーソフトウェアです。"</string>
+    <string name="kroma_is_free_software_under">"Metheus は GNU General Public License v3 のもとで公開されているフリーソフトウェアです。"</string>
     <string name="models_and_components">"モデルとコンポーネント"</string>
     <string name="krea_2_model_license">"Krea 2 モデルのライセンス"</string>
     <string name="krea_ai_s_license_for">"Krea.ai による Krea 2 モデルのライセンスです。モデルに適用され、このアプリのソースコードには適用されません。"</string>
     <string name="anima_model_license">"Anima モデルのライセンス"</string>
     <string name="circlestone_labs_license_for_the">"CircleStone Labs による Anima モデルのライセンスです。モデルに適用され、このアプリのソースコードには適用されません。"</string>
-    <string name="this_phone_s_chip_is">"この端末のチップ %1$s には対応していません。Metheus は Hexagon v73・v75・v79・v81 NPU を持つ Snapdragon で動作します: 8 Gen 2、8s Gen 3、7+ Gen 3（v73）、8 Gen 3（v75）、8 Elite（v79）、8 Elite Gen 5、8 Gen 5（v81）。エンジンは NPU の世代ごとに別々にビルドしています。"</string>
+    <string name="this_phone_s_chip_is">"この端末のチップ %1$s には、この版は対応していません。Snapdragon の端末では Metheus アプリをお使いください。"</string>
     <string name="send_the_log">"ログを送る"</string>
     <string name="download_on_wi_fi_only">"Wi-Fi のときだけダウンロード"</string>
     <string name="free_storage">"空き容量 %1$s"</string>
@@ -42,8 +42,10 @@
     <string name="frees_they_can_be_downloaded">"%1$s が空きます。あとでもう一度ダウンロードできます。"</string>
     <string name="remove">"削除"</string>
     <string name="pause">"一時停止"</string>
+    <string name="resume_download">"再開"</string>
+    <string name="download_paused">"ダウンロードを一時停止しました。再開すると止まったところから続けます。"</string>
+    <string name="download_canceled">"ダウンロードを取り消しました。"</string>
     <string name="not_enough_storage_to_download">"空き容量が足りません: ダウンロード %1$s、空き %2$s。"</string>
-    <string name="about_min_left">" · 残り約 %1$s 分"</string>
     <string name="models_are_ready">"モデルの準備ができました"</string>
     <string name="paused_press_again_to_resume">"一時停止しました。もう一度押すと続きから再開します。"</string>
     <string name="models">"モデル管理"</string>
@@ -65,12 +67,10 @@
     <string name="upscale_2">"×2 アップスケール"</string>
     <string name="settings">"設定"</string>
     <string name="aspect_ratio">"アスペクト比"</string>
-    <string name="m_s">"%1$s分%2$s秒"</string>
-    <string name="s">"%1$s秒"</string>
     <string name="stop">"停止"</string>
     <string name="battery_at_stopped_charge_the">"バッテリー残量 %1$s%%。停止しました。充電してからやり直してください。"</string>
     <string name="picture">"%1$s/%2$s 枚目 · "</string>
-    <string name="step_about_left">"ステップ %1$s/%2$s · %3$s%% · 残り約 %4$s"</string>
+    <string name="step_about_left">"ステップ %1$s/%2$s · %3$s%% · %4$s"</string>
     <string name="stopped_nothing_saved_under_half">"停止しました。ステップが半分に満たないため保存していません。"</string>
     <string name="decoding">"デコード中…"</string>
     <string name="done_in_seed">"完了 %1$s · シード %2$s"</string>
@@ -101,7 +101,7 @@
     <string name="ratio_not_available">"%1$s ではこのアスペクト比を使えません。"</string>
     <string name="save">"保存"</string>
     <string name="save_n">"すべて保存（%1$s）"</string>
-    <string name="saved_to_gallery">"%1$s 枚を Pictures/Metheus に保存しました。"</string>
+    <string name="saved_to_gallery">"%1$s 枚を Pictures/%2$s に保存しました。"</string>
     <string name="not_saved_yet">"まだ保存されていません。残すには「保存」を押してください。"</string>
     <string name="picture_s_ready">"%1$s 枚が完成しました"</string>
     <string name="uninstall_deletes_models">"モデルはアプリ内に保存されます。Metheus をアンインストールするとモデルも削除されます。"</string>
@@ -205,7 +205,7 @@
     <string name="large">"大"</string>
     <string name="eraser">"消しゴム"</string>
     <string name="paint">"塗る"</string>
-    <string name="paint_over_what_to_redraw">"描き直す所を塗ってください。"</string>
+    <string name="paint_over_what_to_redraw">"描き直す所を塗ってください。2本指で拡大できます。"</string>
     <string name="clear">"消去"</string>
     <string name="no_mask">"マスクなし"</string>
     <string name="ui_preview_this_phone_cannot_run">"UI プレビュー：このスマホではモデルを実行できないため、画像は生成されません。"</string>
@@ -219,9 +219,8 @@
     <string name="decoding_the_audio">"音声をデコード中"</string>
     <string name="yue_song_so_far">"%s分"</string>
     <string name="yue_elapsed">"%s経過"</string>
-    <string name="yue_left">"残り約 %s"</string>
     <string name="yue_tokens">"%,dトークン"</string>
-    <string name="done_s_seed_d_saved_to_2" formatted="false">"完了 %s · シード %d · Music/Metheus に保存"</string>
+    <string name="done_s_seed_d_saved_to_2" formatted="false">"完了 %s · シード %d · Music/%s に保存"</string>
     <string name="translated_by_plamo_s" formatted="false">"PLaMo 翻訳: %s"</string>
     <string name="saved">"保存済み"</string>
     <string name="fit_to_screen">"画面に合わせる"</string>
@@ -274,7 +273,7 @@
     <string name="could_not_get_it_ready_s" formatted="false">"準備できませんでした: %s"</string>
     <string name="downloading_s_d_d_mb" formatted="false">"%s をダウンロード中: %d / %d MB"</string>
     <string name="bring_in_a_model">"モデルを取り込む"</string>
-    <string name="an_anima_krea_2_moss_image">"Anima、Krea 2、MOSS-Image の微調整 .safetensors をスマホ上でエンジン用に変換します。変換後のモデルはファイルと同程度の容量（Q8 は半分、Q4 は 4 分の 1）を使い、オンラインで取得した場合は変換が終わるまでダウンロードも残るため、その間は約 2 倍必要です。テキストエンコーダーと VAE は標準のままです。ターボでないモデルはステップを増やし（多くは 20〜30）、サンプラーをそのモデルに合わせてください。"</string>
+    <string name="an_anima_krea_2_moss_image">"Anima、FLUX.2 Klein 4B の微調整 .safetensors をスマホ上でエンジン用に変換します。変換後のモデルはファイルと同程度の容量（Q8 は半分、Q4 は 4 分の 1）を使い、オンラインで取得した場合は変換が終わるまでダウンロードも残るため、その間は約 2 倍必要です。テキストエンコーダーと VAE は標準のままです。ターボでないモデルはステップを増やし（多くは 20〜30）、サンプラーをそのモデルに合わせてください。"</string>
     <string name="import_a_model_file">"モデルファイルを取り込む"</string>
     <string name="find_a_model_online">"モデルをオンラインで探す"</string>
     <string name="as_they_run_nothing_written">"ランタイム（ファイルを書かない）"</string>
@@ -286,7 +285,7 @@
     <string name="none_of_its_files_is_in" formatted="false">"未対応の形式のみです: %s"</string>
     <string name="fp16_as_made">"fp16（元の品質）"</string>
     <string name="q8_half_the_size">"Q8（半分の容量）"</string>
-    <string name="int8_half_the_size_faster">"INT8（容量半分、NPUで高速）"</string>
+    <string name="int8_half_the_size_faster">"INT8（容量半分）"</string>
     <string name="int8_copy_of_a_downloaded_model">"ダウンロード済みモデルのINT8コピーを作成"</string>
     <string name="no_downloaded_fp16_model_to_convert">"INT8コピーを作れるfp16モデル（Anima、Krea 2、MOSS-Image、FLUX.2 Klein）がありません。"</string>
     <string name="q4_a_quarter_lower_quality">"Q4（4 分の 1、品質低め）"</string>
@@ -302,7 +301,7 @@
     <string name="s_the_fine_tunes_need_its" formatted="false">"%s: ファインチューンにはテキストエンコーダーと VAE が必要です。設定 → モデル管理 で %s をダウンロードしてください（「内蔵モデルを含める」を外すとエンコーダーと VAE だけ）。"</string>
     <string name="no_model_to_draw_with_bring">"描画に使えるモデルがありません。ファインチューンを取り込む（拡張モード → モデル横の歯車）か、標準モデルを再ダウンロードしてください。"</string>
     <string name="delete_an_imported_model">"取り込んだモデルを削除"</string>
-    <string name="pick_what_to_save_save_button">"選んで保存（保存ボタン）"</string>
+    <string name="pick_what_to_save_save_button">"アプリ内に保管し、選んで保存（保存ボタン、長押しで保存先を選択）"</string>
     <string name="save_every_picture_automatically">"すべて自動保存"</string>
     <string name="saving_pictures">"画像の保存"</string>
     <string name="you_can_change_this_in_settings">"設定で変更できます。"</string>
@@ -324,7 +323,7 @@
     <string name="read_from_a_picture">"画像から読み込む"</string>
     <string name="save_the_current_one">"今の内容を保存"</string>
     <string name="negative_prompt_used_when_cfg_1">"ネガティブプロンプト（拡張設定で CFG を 1 より大きくすると適用）"</string>
-    <string name="this_model_samples_in_its_own">"このモデルは決まった独自の方式でサンプリングします（YuE2 は曲モデル独自の方式）。サンプラー設定はほかのモデルで使えます。"</string>
+    <string name="this_model_samples_in_its_own">"このモデルは決まった独自の方式でサンプリングします。サンプラー設定はほかのモデルで使えます。"</string>
     <string name="these_apply_to_moss_image_turbo">"MOSS-Image に適用されます。「Turbo 8 steps」と「Turbo 4 steps」は HaDeS ターボ（モデルに載せる LoRA、Euler・shift 5・CFG 1 固定。8 ステップの方がきれいで、4 ステップは約 2 倍速い）。他は公開された元のモデル（SFT やその微調整）をそのまま動かすもので、通常 CFG 3・shift 5・20〜50 ステップです。CFG が 1 より大きいとステップごとにモデルを 2 回計算します。"</string>
     <string name="these_apply_to_krea_2_the">"Krea 2 に適用されます。スケジューラーの「Krea Turbo」はターボモデルの蒸留に使ったスケジュールです。Krea 2 Turbo はこのスケジュール・Euler・CFG 1 で蒸留されており、他の選択肢はターボでない Krea 2（raw）用か試し用です。CFG を 1 より大きくすると 1 ステップで 2 回計算します。"</string>
     <string name="these_apply_to_anima_a_turbo">"Anima に適用されます。ターボモデルは既定値（ER-SDE、simple）に合わせて蒸留されており、変えると通常は品質が落ちます。他の選択肢はターボでない微調整モデル向けです。"</string>
@@ -362,6 +361,25 @@
     <string name="tap_the_arrow_for_options">"モデルの ▾ を押すと、重みの形式（FP16・INT8・Q4）などの設定が開きます。内蔵モデルを入れずに VAE とエンコーダーだけを取得し、設定 → 拡張モードからファインチューンだけを使うこともできます。"</string>
     <string name="waiting_for_the_npu">"NPU がまだ開けません。%1$s 秒後にもう一度試します…"</string>
     <string name="opt_auto_save">"ギャラリーに自動保存"</string>
+    <string name="opt_auto_translate">"生成時にプロンプトを英語に翻訳"</string>
+    <string name="start_mode_edit">"編集"</string>
+    <string name="include_edit_files" formatted="false">"編集機能を含める（参照画像、+%s）"</string>
+    <string name="album">"アルバム"</string>
+    <string name="model_version">"バージョン："</string>
+    <string name="yue_steps_title">"音声の拡散ステップ（少ないほど速い、元は32）"</string>
+    <string name="album_more">"もっと見る"</string>
+    <string name="album_empty">"まだ画像がありません。保存した画像がここに表示されます。"</string>
+    <string name="album_all">"すべて"</string>
+    <string name="album_favorites">"お気に入り"</string>
+    <string name="album_model">"モデル"</string>
+    <string name="album_delete_n">"%d枚を削除"</string>
+    <string name="album_share_n">"%d枚を共有"</string>
+    <string name="album_category">"分類"</string>
+    <string name="album_note">"保存した画像（ギャラリー・アプリのアルバム）。長押しで複数選択。"</string>
+    <string name="cat_none">"未分類"</string>
+    <string name="cat_real">"実写"</string>
+    <string name="cat_anime">"アニメ"</string>
+    <string name="cat_other">"その他"</string>
     <string name="opt_adult">"成人向けコンテンツの表示"</string>
     <string name="opt_extended">"拡張モード"</string>
     <string name="opt_diag">"診断ログ"</string>
@@ -404,4 +422,79 @@
     <string name="opt_light">"ライトモード"</string>
     <string name="trial_anima_first">"このチップは試験的な対応です。まず Anima を試してください。Anima が動かない場合、ほかのモデルも動きません。"</string>
     <string name="info_finetune_s" formatted="false">"ファインチューン: %s"</string>
+    <string name="reference_pictures_add_d" formatted="false">"参照画像（編集）：%d 枚 · タップで追加"</string>
+    <string name="up_to_3_references_remove_one">"参照画像は最大 3 枚です。画像の ✕ で外せます"</string>
+    <string name="remove_this_reference">"この参照画像を外す"</string>
+    <string name="opt_battery_free">"バックグラウンドでも動作を続ける（バッテリー制限なし）"</string>
+    <string name="battery_free_ask">"一部のスマートフォンは電池節約のためバックグラウンドのアプリを止めるため、複数枚の生成や長いダウンロードが途切れることがあります。Metheus をバッテリー制限なしで動作させますか？"</string>
+    <string name="edit_whole">"結果全体"</string>
+    <string name="edit_changed_only">"変わった部分だけ合成"</string>
+    <string name="point_select">"タップで選択"</string>
+    <string name="point_select_reading">"画像を読み込み中…"</string>
+    <string name="point_select_hint">"物をタップするとマスクに追加されます。消しゴムにしてタップすると外れます。"</string>
+    <string name="crop_free">"自由"</string>
+    <string name="crop_output">"出力 %1$s×%2$s"</string>
+    <string name="crop_hint">"枠の中をドラッグで移動、角や辺をドラッグで大きさを変えます。"</string>
+    <string name="crop_this">"切り抜き"</string>
+    <string name="ext_ask_title">"拡張モードをオンにしますか？"</string>
+    <string name="ext_ask_msg">"拡張モードではサンプラー、スケジューラー、CFG、shift、ネガティブプロンプト、微調整モデルの読み込み（INT8 コピー付き）、温度表示が使えます。内蔵モデルは蒸留モデルのため一部の値は固定で、微調整モデルではすべて調整できます。あとで設定から変更できます。"</string>
+    <string name="ext_ask_on">"オンにする"</string>
+    <string name="ext_ask_later">"あとで"</string>
+    <string name="tune_fixed_hint">"このモデルの既定値 · タップで拡張モード"</string>
+    <string name="saved_to_file">"ファイルに保存しました。"</string>
+    <string name="save_failed">"保存できませんでした。"</string>
+    <string name="pictures_in_the_app">"アプリ内に保管した画像"</string>
+    <string name="pictures_saved_elsewhere">"保存済み"</string>
+    <string name="pictures_not_saved">"まだ保存していない画像"</string>
+    <string name="opt_keep_pictures">"生成した画像をアプリ内に保管（オフ：アプリ再起動で消えます）"</string>
+    <string name="keep_newest_pictures">"最新の画像だけ保管し、古いものから削除"</string>
+    <string name="saved_to_app_album">"アプリのアルバムに %1$s 枚保存しました。"</string>
+    <string name="album_delete_private">"アプリのアルバムから %1$d 枚を削除しますか？元に戻せません。"</string>
+    <string name="album_private">"アルバムをスマホのギャラリーに表示しない"</string>
+    <string name="album_private_note">"保存した画像はギャラリーではなく Metheus の中だけに残ります。Metheus を削除すると一緒に消えるので、残したいものは共有で書き出してください。"</string>
+    <string name="album_move_in">"ギャラリーにある Metheus の画像 %1$d 枚をアプリのアルバムに移しますか？ギャラリーから消す前にシステムが確認します。"</string>
+    <string name="album_move">"移す"</string>
+    <string name="trash_desc">"画像を削除"</string>
+    <string name="trash_ask_title">"この画像を削除しますか？"</string>
+    <string name="trash_saved_stays">"ギャラリーやアルバムに保存したコピーは残ります。"</string>
+    <string name="dont_ask_again">"今後表示しない"</string>
+    <string name="picture_deleted">"画像を削除しました"</string>
+    <string name="album_cats_edit">"カテゴリを編集"</string>
+    <string name="album_cats_note">"オンにしたカテゴリは「すべて」に表示しません（そのカテゴリのボタンでは表示されます）。最大%1$d個、標準のカテゴリも削除できます。"</string>
+    <string name="album_cat_new">"新しいカテゴリ"</string>
+    <string name="album_cat_add">"追加"</string>
+    <string name="album_move_out">"アプリのアルバムにある画像%1$d枚をギャラリーに戻しますか？"</string>
+    <string name="album_move_back">"戻す"</string>
+    <string name="album_keep_in_app">"アプリに残す"</string>
+    <string name="album_old_title">"以前の画像を読み込みますか？"</string>
+    <string name="album_old_msg">"このインストールより前にMetheusが保存した画像（ギャラリーのPictures/%1$s）はアルバムに表示されません。写真の権限を求めないため、このインストールで保存したものしか見えないからです。次の画面でそのフォルダだけを許可すると、すべてここに表示されます。ほかのフォルダは見ません。"</string>
+    <string name="album_old_load">"読み込む"</string>
+    <string name="album_old_skip">"しない"</string>
+    <string name="album_old_button">"以前の画像を読み込む"</string>
+    <string name="int8_from_low_bit">"INT8 · ファイルの約2倍のサイズ、画質はファイルのまま"</string>
+    <string name="album_select_all">"すべて選択"</string>
+    <string name="album_move_in2">"ギャラリーにあるMetheusの画像%1$d枚をアプリのアルバムに移しますか？ギャラリーからは削除されます（システムが一度確認し、拒否すると何も変わりません）。あとでこの設定をオフにするとギャラリーに戻せます。"</string>
+    <string name="album_not_now">"あとで"</string>
+    <string name="trash_saved_goes">"ギャラリーやアルバムに保存したコピーも削除されます。"</string>
+    <string name="start_image_add">"+ 開始画像を入れる (img2img)"</string>
+    <string name="start_image_change">"開始画像を変える"</string>
+    <string name="start_image_remove">"開始画像を外す"</string>
+    <string name="reference_add_none">"+ 参照画像を入れる (編集、最大3枚)"</string>
+    <string name="reference_add_more" formatted="false">"+ 参照画像を追加 (%d/3)"</string>
+    <string name="point_by_thing">"MobileSAM (AI)"</string>
+    <string name="point_by_colour">"似た色"</string>
+    <string name="point_how_thing">"MobileSAM が押した物体を輪郭ごと丸ごと選びます。"</string>
+    <string name="point_how_colour">"押した所とつながった、近い色の範囲を選びます。"</string>
+    <string name="point_no_sam">"近い色で選びます(MobileSAM なし)。"</string>
+    <string name="local_api">"ローカル画像API"</string>
+    <string name="local_api_on">"ローカル画像APIオン"</string>
+    <string name="opt_local_api">"ローカル画像API (SillyTavern)"</string>
+    <string name="opt_local_api_hint">"他のアプリが http://127.0.0.1:%1$d で画像を依頼します。SillyTavern: 画像生成、ソース Stable Diffusion WebUI (AUTOMATIC1111)、このアドレス。依頼で指定がなければ、この画面のモデル・LoRA・ステップで生成します。"</string>
+    <string name="opt_local_api_lan">"同じネットワークの他の機器も許可"</string>
+    <string name="opt_local_api_port">"ポート(1024〜65535、標準 8081)"</string>
+    <string name="local_api_lan_warn">"同じWi-Fiの誰でもパスワードなしでこの端末に画像を依頼できるようになります。信頼できるネットワークでのみオンにしてください。"</string>
+    <string name="fixed_prompt">"固定プロンプト"</string>
+    <string name="fixed_prompt_hint">"このモデルだけ、プロンプトの前に常に付きます"</string>
+    <string name="negative_prompt">"ネガティブプロンプト"</string>
+    <string name="storage_unavailable">現在、端末のストレージを利用できません。アプリを閉じて、しばらくしてから開き直してください。</string>
 </resources>

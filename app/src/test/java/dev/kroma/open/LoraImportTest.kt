@@ -1,12 +1,32 @@
 package dev.kroma.open
 
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assume.assumeTrue
 import org.junit.Test
 import java.io.File
 
-/** LoRA conversion checks that read real files: each runs only with its environment variable set (the files do not belong here). */
+/**
+ * The phone's LoRA conversion against the reference one (a Python script on a PC): the files must be the same byte
+ * for byte. The pairs come from the environment -- LORA_TEST="<file.safetensors>|<reference dir>;..." -- and the
+ * test is skipped without it, since neither the LoRAs nor the reference output belong in this repository.
+ */
 class LoraImportTest {
+    @Test fun sameBytesAsTheReference() {
+        val spec = System.getenv("LORA_TEST"); assumeTrue(!spec.isNullOrBlank())
+        for (pair in spec!!.split(";").filter { it.isNotBlank() }) {
+            val (src, ref) = pair.split("|").map { File(it.trim()) }
+            val out = File(System.getProperty("java.io.tmpdir"), "lora_test_" + src.nameWithoutExtension.hashCode()).apply { deleteRecursively() }
+            val r = LoraImport.convert(src, out)
+            val want = ref.listFiles { f -> f.name.endsWith(".f16") }!!.map { it.name }.sorted()
+            val got = out.listFiles { f -> f.name.endsWith(".f16") }!!.map { it.name }.sorted()
+            assertEquals("${src.name}: which Linears", want, got)
+            for (n in want) assertArrayEquals("${src.name}: $n", File(ref, n).readBytes(), File(out, n).readBytes())
+            println("LORA ${src.name}: ${r.pairs} Linears identical to the reference, ${r.skipped} skipped")
+            out.deleteRecursively()
+        }
+    }
+
     /**
      * The Anima conversion run on a PC, its output kept for a script to check against the weights it should stand for
      * (a reduced LoKr is not a byte-for-byte matter): ANIMA_LORA_TEST="<file.safetensors>|<output dir>".
@@ -20,8 +40,8 @@ class LoraImportTest {
     }
 
     /**
-     * Which model a file is for, and that it converts for that model: DETECT_LORA_TEST="<file>=<anima|klein>;...".
-     * (An Anima file once went in as another model's LoRA of 56 "layers": names alone are not enough.)
+     * Which model a file is for, and that it converts for that model: DETECT_LORA_TEST="<file>=<anima|krea>;...".
+     * (An Anima file once went in as a Krea LoRA of 56 "layers": names alone are not enough.)
      */
     @Test fun detectsTheModel() {
         val spec = System.getenv("DETECT_LORA_TEST"); assumeTrue(!spec.isNullOrBlank())
@@ -29,11 +49,11 @@ class LoraImportTest {
             val src = File(pair.substringBeforeLast("=").trim()); val want = pair.substringAfterLast("=").trim()
             assertEquals(src.name, want, LoraImport.detect(src))
             val out = File(System.getProperty("java.io.tmpdir"), "lora_detect_" + src.nameWithoutExtension.hashCode()).apply { deleteRecursively() }
-            val r = if (want == "anima") LoraImport.convertAnima(src, out) else LoraImport.convertKlein(src, out)
+            val r = if (want == "anima") LoraImport.convertAnima(src, out) else LoraImport.convert(src, out)
             println("DETECT ${src.name}: $want, ${r.pairs} Linears, ${r.skipped} skipped")
             // the other model's converter must refuse it
             val other = File(out.path + "_x")
-            val wrong = runCatching { if (want == "anima") LoraImport.convertKlein(src, other) else LoraImport.convertAnima(src, other) }
+            val wrong = runCatching { if (want == "anima") LoraImport.convert(src, other) else LoraImport.convertAnima(src, other) }
             assertEquals("${src.name} must not convert for the other model", true, wrong.isFailure)
             out.deleteRecursively(); other.deleteRecursively()
         }
@@ -50,7 +70,7 @@ class LoraImportTest {
         for (src in files) {
             val model = runCatching { LoraImport.detect(src) }.getOrElse { "ERROR ${it.javaClass.simpleName}: ${it.message?.take(60)}" }
             val line = when (model) {
-                "anima", "klein" -> runCatching { out.deleteRecursively(); if (model == "anima") LoraImport.convertAnima(src, out) else LoraImport.convertKlein(src, out) }
+                "anima", "krea" -> runCatching { out.deleteRecursively(); if (model == "anima") LoraImport.convertAnima(src, out) else LoraImport.convert(src, out) }
                     .fold({ "${it.pairs} layers${if (it.adaln > 0) " + ${it.adaln} modulation" else ""}, ${it.skipped} left out" }, { "FAILED ${it.message?.take(80)}" })
                 else -> "-"
             }

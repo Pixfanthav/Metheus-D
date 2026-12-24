@@ -71,7 +71,11 @@ internal class ZoomView(ctx: Context, private val onSwipe: (Int) -> Unit) : View
             return true
         }
         override fun onFling(a: MotionEvent?, b: MotionEvent, vx: Float, vy: Float): Boolean {
-            if (a != null && scale <= fit * 1.05f && Math.abs(b.x - a.x) > width / 6 && Math.abs(b.x - a.x) > Math.abs(b.y - a.y)) onSwipe(if (b.x < a.x) 1 else -1)
+            if (a == null || scale > fit * 1.05f || pinch.isInProgress) return true
+            val mx = b.x - a.x; val my = b.y - a.y
+            // sideways or up and down, the same: towards the left or the top is the next picture
+            if (Math.abs(mx) > width / 6 && Math.abs(mx) > Math.abs(my)) onSwipe(if (mx < 0) 1 else -1)
+            else if (Math.abs(my) > height / 8 && Math.abs(my) > Math.abs(mx)) onSwipe(if (my < 0) 1 else -1)
             return true
         }
     })
@@ -95,7 +99,9 @@ internal class ZoomView(ctx: Context, private val onSwipe: (Int) -> Unit) : View
 internal fun pictureInfo(meta: String?): String {
     val m = meta?.let { runCatching { org.json.JSONObject(it) }.getOrNull() } ?: return tr(R.string.no_information_for_this_picture)
     val out = ArrayList<String>()
-    m.optString("model").takeIf { it.isNotEmpty() }?.let { out.add(it) }
+    // a fine-tune's picture: its family alone (pictures made before 0.11.3 carry the built-in model's full name there)
+    (if (m.optString("finetune").isNotEmpty() && m.optString("model_id").isNotEmpty()) ModelKind.family(m.optString("model_id")) else m.optString("model"))
+        .takeIf { it.isNotEmpty() }?.let { out.add(it) }
     // a fine-tune brought in: the model line alone reads the same as the built-in model's (its weight format is the fine-tune's)
     m.optString("finetune").takeIf { it.isNotEmpty() }?.let { out.add(tr(R.string.info_finetune_s).format(it)) }
     val size = if (m.has("width")) "${m.optInt("width")}×${m.optInt("height")}" else null
@@ -103,9 +109,14 @@ internal fun pictureInfo(meta: String?): String {
     listOfNotNull(size, steps, m.optString("sampler").takeIf { it.isNotEmpty() }?.let { s -> s + (m.optString("scheduler").takeIf { it.isNotEmpty() }?.let { " · $it" } ?: "") },
         if (m.has("cfg")) "CFG %.1f".format(m.optDouble("cfg")) else null).takeIf { it.isNotEmpty() }?.let { out.add(it.joinToString(" · ")) }
     if (m.has("seed")) out.add(tr(R.string.info_seed_d).format(m.optLong("seed")))
-    // every LoRA on the picture, one a line, its strength as the 0..1 number the LoRA cards use (80% -> 0.8)
-    m.optJSONArray("loras")?.let { a -> for (i in 0 until a.length()) a.optJSONObject(i)?.let { l ->
-        out.add("LoRA ${l.optString("name")} ${java.math.BigDecimal(l.optInt("pct")).movePointLeft(2).stripTrailingZeros().toPlainString()}") } }
+    // the LoRAs on one line, each with its strength as the 0..1 number the LoRA cards use (80% -> 0.8): one a line pushed the
+    // picture smaller with every LoRA. A long name is cut, and past about two lines the rest is counted (+n)
+    m.optJSONArray("loras")?.let { a ->
+        val ls = (0 until a.length()).mapNotNull { a.optJSONObject(it) }.map { l -> val n = l.optString("name")
+            (if (n.length > 28) n.take(27) + "…" else n) + " " + java.math.BigDecimal(l.optInt("pct")).movePointLeft(2).stripTrailingZeros().toPlainString() }
+        if (ls.isNotEmpty()) { val shown = ArrayList<String>(); var len = 0
+            for (x in ls) { if (shown.isNotEmpty() && len + x.length > 80) break; shown.add(x); len += x.length + 3 }
+            out.add("LoRA  " + shown.joinToString(" · ") + if (shown.size < ls.size) "  +${ls.size - shown.size}" else "") } }
     m.optJSONObject("gen")?.let { g ->
         val sec = g.optDouble("seconds", -1.0)
         if (sec >= 0) { val t = Math.round(sec * 10); val s = t / 10; out.add(tr(R.string.info_made_in_s).format(if (s >= 60) "${s / 60}:%02d.%d".format(s % 60, t % 10) else "$s.${t % 10}s")) }
@@ -127,6 +138,7 @@ internal fun MainActivity.openViewer() {
     lateinit var zoom: ZoomView
     lateinit var use: View
     lateinit var shareBtn: View
+    lateinit var delBtn: View
     // the information panel: a band of its own between the picture and the buttons, never over the picture (the picture fits
     // the space left, which costs a square picture nothing on a tall screen). A tap folds it away and gives the picture the room
     var infoWanted = true
@@ -134,8 +146,9 @@ internal fun MainActivity.openViewer() {
         setTextColor(Color.argb(230, 255, 255, 255)); textSize = 12.5f; setLineSpacing(0f, 1.15f); setPadding(px(14), px(6), px(14), px(2))
     }
     fun sync() {
-        use.visibility = if (lastMeta != null && !running) View.VISIBLE else View.GONE; shareBtn.isEnabled = lastFile != null && !running
-        info.text = pictureInfo(lastMeta)
+        use.visibility = if (lastMeta != null && !running) View.VISIBLE else View.GONE; shareBtn.isEnabled = lastFile != null && !running; delBtn.isEnabled = shareBtn.isEnabled
+        // where in this session's pictures it is, when there is more than one to page through
+        info.text = (if (shots.size > 1) "${shotAt + 1} / ${shots.size}\n" else "") + pictureInfo(lastMeta)
     }
     zoom = ZoomView(this) { step ->
         val before = lastBitmap
@@ -145,12 +158,15 @@ internal fun MainActivity.openViewer() {
     }
     use = primary(tr(R.string.use_these_settings)) { lastMeta?.let { dlg.dismiss(); applyPictureMeta(it) } }
     shareBtn = button(tr(R.string.share)) { shareLast() }
+    // the same delete as the foot bar's (asked first unless "don't ask again"); the picture before it comes up, or the viewer closes
+    delBtn = button(tr(R.string.delete)) { trashShown { lastBitmap?.let { zoom.show(it); sync() } ?: dlg.dismiss() } }
     zoom.onTap = { infoWanted = !infoWanted; info.visibility = if (infoWanted) View.VISIBLE else View.GONE }
     // enlarged: the panel steps aside (it comes back as it was when the picture is fitted again)
     zoom.onZoomed = { z -> info.visibility = if (infoWanted && !z) View.VISIBLE else View.GONE }
     val bar = LinearLayout(this).apply {
         orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER; setPadding(px(10), px(8), px(10), px(12))
-        listOf(use, shareBtn, button(tr(R.string.close)) { dlg.dismiss() }).forEachIndexed { i, v ->
+        listOf(use, shareBtn, delBtn, button(tr(R.string.close)) { dlg.dismiss() }).forEachIndexed { i, v ->
+            v.setPadding(px(6), px(6), px(6), px(6)); (v as android.widget.Button).fitOneLine(15f)
             addView(v, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, if (i == 0) 1.6f else 1f).apply { if (i > 0) marginStart = px(8) }) }
     }
     val root = LinearLayout(this).apply {

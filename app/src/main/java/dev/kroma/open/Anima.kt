@@ -17,7 +17,7 @@ import java.nio.LongBuffer
  *  shape : every aspect ratio by its RoPE table (rope_<W>x<H>.bin), a picture using the first gh*gw of the NB token rows
  *  LoRA  : [loraSet], run or baked by the engine; a LoRA's modulation Linears through [lora]'s adaln.txt
  *  sample: ER-SDE over the "simple" schedule at shift 3, CFG 1 (the Turbo distillation needs no guidance).
- *  end   : the same Wan21 latent and VAE decoder as Krea ([Wan21Vae.decode]).
+ *  end   : the same Wan21 latent and VAE decoder as Krea ([KreaGen.decode]).
  *
  * Files: anima/te/qwen3_te.onnx (+ .data), anima/llm_adapter.onnx, anima/tok/t5_vocab.tsv, anima/tok/t5_charsmap.bin,
  * tok/qwen_*.txt (shared with Krea), anima_bundle/anima.txt ("<NB> <steps> <cfg>").
@@ -31,8 +31,11 @@ class AnimaGen(
 ) {
     private val env = OrtEnvironment.getEnvironment()
     private val adir = File(root, "anima")
-    private val NB: Int = File(bundle, "anima.txt").readText().trim().split(Regex("\\s+"))[0].toInt()
     private val LH = H / 8; private val LW = W / 8; private val gh = LH / 2; private val gw = LW / 2
+    // the blocks' rows follow the picture (the engine takes any count; rounded as its attention wants, [MossGen.rows]): 512 x 512 runs
+    // 1024 rows, not the bundle's 4096 (about four times faster), and past 1024 x 1024 the sizes open up to [maxTokens]
+    private val bundleNB: Int = File(bundle, "anima.txt").readText().trim().split(Regex("\\s+"))[0].toInt()
+    private val NB: Int = if (Chip.detect()?.arch == "mdla") bundleNB else MossGen.rows(gh * gw)   // the MDLA graph: the bundle's rows, the ones checked
     private val LAT = 16 * LH * LW
     var lastX0: FloatArray? = null; private set
     var doneSteps = 0; private set
@@ -41,7 +44,7 @@ class AnimaGen(
     private var heldPrompt: String? = null; private var heldCtx: FloatArray? = null
     fun close() {}
 
-    init { require(gh * gw <= NB) { "${W}x$H is over this bundle's token budget" } }
+    init { require(gh * gw <= maxTokens()) { "${W}x$H is over the largest size here" } }
 
     // no prepacking: ORT would otherwise copy the 2.4GB of encoder weights into packed form before the first run, which is most
     // of what made the text step take 5-13 s instead of about 3 s
@@ -98,7 +101,11 @@ class AnimaGen(
         return FloatArray(CTX * 1024).also { System.arraycopy(adapted, 0, it, 0, minOf(t5.size, CTX) * 1024) }
     }
 
-    // rectified flow with a time shift (3 is the model's own); the schedule and the samplers are Sched's
+    // CONST flow matching with a time shift (3 is the model's own). Schedulers as ComfyUI has them: "simple" (the default, with
+    // its offset first sigma), "karras" (rho 7 between the model's smallest and largest sigma) and "linear" (even steps in time).
+    // The last entry is 0.
+    private fun ns(x: Double) = x * (Math.exp(Math.pow(x, 0.3)) + 10.0)
+    private fun halfLogSnr(s: Double) = -(Math.log(s) - Math.log1p(-s))
 
     fun generate(prompt: String, qtok: QwenTok, steps: Int, seed: Long,
                  onPreview: ((FloatArray) -> Unit)? = null, onUnit: ((Int, Int, Int) -> Unit)? = null,
@@ -114,7 +121,7 @@ class AnimaGen(
         }.also { Thread(it, "text").start() }
         if (tune !== Advanced.DEFAULT) log("  advanced: $tune")
         val ropeFile = File(bundle, "rope_${W}x$H.bin")
-        val rope = if (ropeFile.exists()) ByteBuffer.wrap(ropeFile.readBytes()).order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer().let { b -> FloatArray(b.remaining()).also { b.get(it) } }
+        val rope = if (ropeFile.exists() && NB == bundleNB) ByteBuffer.wrap(ropeFile.readBytes()).order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer().let { b -> FloatArray(b.remaining()).also { b.get(it) } }
                    else ropeTable(W, H, NB)
         val cos = rope.copyOfRange(0, NB * 64); val sin = rope.copyOfRange(NB * 64, NB * 128)
 
@@ -206,14 +213,15 @@ class AnimaGen(
             // (Differential Diffusion, as in KreaGen: a cell is redrawn once its mask reaches the step's sigma)
             fun keepOut(s: Float) { if (n0 != null) { val hw = mask!!.size; for (j in 0 until LAT) { val m = mask[j % hw]; if (m <= 0f || m < s) x[j] = s * n0[j] + (1 - s) * init!![j] } } }
             val sampler = FlowSampler(tune.sampler, sig, i0, ::noise, tune.shift)
+            val prof = Engine.OpProf()
             for (i in i0 until nSteps) {
                 if (stop()) break
                 val t0 = System.currentTimeMillis(); val e0 = tExec
                 keepOut(sig[i].toFloat())
                 val den = try {
-                    val dp = denoise(x, sig[i], i)
+                    val dp = denoise(x, sig[i], i); prof.add()
                     // classifier-free guidance: the prediction pushed away from the negative prompt's by the scale
-                    if (negCtx == null) dp else { val dn = denoise(x, sig[i], i, negCtx); val g = tune.cfg.toFloat(); FloatArray(LAT) { dn[it] + g * (dp[it] - dn[it]) } }
+                    if (negCtx == null) dp else { val dn = denoise(x, sig[i], i, negCtx); prof.add(); val g = tune.cfg.toFloat(); FloatArray(LAT) { dn[it] + g * (dp[it] - dn[it]) } }
                 } catch (e: InterruptedException) { break }      // a stop mid-step abandons that step
                 sampler.step(x, den, i)
                 lastX0 = den; doneSteps = i + 1
@@ -221,6 +229,7 @@ class AnimaGen(
                 if (i + 1 < steps) onPreview?.invoke(den)
                 onStep(i + 1, System.currentTimeMillis() - t0)
             }
+            prof.line()?.let(log)
             keepOut(0f)
             return x
         } finally { eng.close() }
@@ -250,7 +259,8 @@ class AnimaGen(
         }.getOrNull()
         private fun modsKey(adDir: File, steps: Int, tune: Advanced.Tuning, loraLib: File?, st: Float) =
             "${adDir.absolutePath}|${File(adDir, "adaln.f16").lastModified()}|$steps|${tune.shift}|${tune.scheduler}|${loraLib?.absolutePath}|${loraLib?.let { File(it, "info.json").lastModified() }}|$st" +
-                ""
+                // uni_pc runs on other sigmas for the same steps and scheduler (Sched.forSampler): its vectors are its own
+                (if (tune.sampler == "uni_pc") "|uni_pc" else "")
         private fun modsFile(adir: File, key: String) = File(File(adir, "mods_cache"), java.security.MessageDigest.getInstance("SHA-256").digest(key.toByteArray()).joinToString("") { "%02x".format(it) } + ".f32")
         private var warming: Thread? = null
         /** The modulations of [steps] at the chosen schedule computed ahead and kept on disk, from the moment Anima is chosen or its steps or
@@ -271,14 +281,15 @@ class AnimaGen(
                         .onSuccess { log("modulations ahead: $steps steps, ${tune.scheduler} shift ${tune.shift} · ${(System.currentTimeMillis() - t) / 1000.0}s") }
                         .onFailure { log("modulations ahead failed: ${it.message}") } }, "adaln-ahead").apply { isDaemon = true; start() } }
         }
-        /** The token rows a bundle's blocks were built for (anima.txt's first number): a picture of gh*gw tokens needs gh*gw <= this. */
-        fun budget(bundle: File): Int = runCatching { File(bundle, "anima.txt").readText().trim().split(Regex("\\s+"))[0].toInt() }.getOrDefault(4096)
+        /** The most tokens (16 x 16 pixels each) a picture may have: 2048 x 2048, or 1408 x 1408 with 4 MB of VTCM ([Chip.smallVtcm]).
+         *  The engine runs as many rows as the picture needs (1.03 GB of the DSP's address space at 2048 x 2048). */
+        fun maxTokens(): Int = if (Chip.detect()?.arch == "mdla") 4096 else if (Chip.detect()?.smallVtcm == true) (1408 / 16) * (1408 / 16) else (2048 / 16) * (2048 / 16)
+        /** kept for the callers that ask a bundle: the same as [maxTokens] now that the rows follow the picture */
+        @Suppress("UNUSED_PARAMETER") fun budget(bundle: File): Int = maxTokens()
         /** Any size whose sides are multiples of 16 (one token = 16x16 pixels) and whose tokens fit the bundle's rows. */
         fun accepts(bundle: File, w: Int, h: Int) = w % 16 == 0 && h % 16 == 0 && w >= 256 && h >= 256 && (w / 16) * (h / 16) <= budget(bundle)
-        /** The RoPE table of a size, cos then sin, [NB, 64] each, spare rows identity: the 3D video RoPE of NVIDIA Cosmos (Apache-2.0)
-         *  that Anima keeps -- per head 128 dims as time | height | width (each spatial part 128 / 6 * 2 = 42 dims), the frequencies
-         *  1 / theta^(2k / 42) with theta = 10000 * 4^(42 / 40) (the NTK extrapolation ratio 4), one frame: the time part stays at angle 0.
-         *  The same numbers as the rope_<W>x<H>.bin files (checked to 3e-6 against 832x1216). */
+        /** The RoPE table of a size, cos then sin, [NB, 64] each, spare rows identity: ComfyUI's Cosmos RoPE3D for Anima (h and w
+         *  extrapolation ratio 4, one frame) -- the same numbers as the rope_<W>x<H>.bin files (checked to 3e-6 against 832x1216). */
         fun ropeTable(w: Int, h: Int, nb: Int): FloatArray {
             val gh = h / 16; val gw = w / 16; val dimH = 128 / 6 * 2; val dimT = 128 - 2 * dimH; val nh = dimH / 2; val nt = dimT / 2
             val ntk = Math.pow(4.0, dimH.toDouble() / (dimH - 2)); val theta = 10000.0 * ntk

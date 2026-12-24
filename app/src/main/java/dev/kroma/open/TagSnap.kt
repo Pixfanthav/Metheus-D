@@ -90,13 +90,16 @@ object TagSnap {
         val t0 = System.currentTimeMillis()
         return runCatching {
             val ix = index(root)
-            val parts = text.split(",").map { it.trim() }.filter { it.isNotEmpty() }
+            // quoted words (a sign's text) are not tags: kept whole, commas and all, and left as written
+            val (bare, qs) = Translator.Quotes.protect(text)
+            fun quoted(p: String) = "\"QTEXT" in p
+            val parts = bare.split(",").map { it.trim() }.filter { it.isNotEmpty() }
             // first a tag as it is (any case, _ or spaces) or one of its aliases; the model only for the rest
             val to = HashMap<String, String>()
             fun key(p: String) = p.lowercase().replace('_', ' ').split(' ').filter { it.isNotEmpty() }.joinToString(" ")
-            for (p in parts) { val k = key(p); val t = if (k in ix.nameSet) k else ix.alias[k]; if (t != null && t != p) to[p] = t }
-            val short = parts.filter { p -> p !in to && key(p) !in ix.nameSet && p.split(' ').count { it.isNotEmpty() } <= 4 && p.all { it.code < 128 } }.distinct()
-            if (short.isEmpty()) { log("tags ${System.currentTimeMillis() - t0} ms: " + (if (to.isEmpty()) "no change" else "${to.size} changed")); return parts.joinToString(", ") { to[it] ?: it } }
+            for (p in parts) { if (quoted(p)) continue; val k = key(p); val t = if (k in ix.nameSet) k else ix.alias[k]; if (t != null && t != p) to[p] = t }
+            val short = parts.filter { p -> !quoted(p) && p !in to && key(p) !in ix.nameSet && p.split(' ').count { it.isNotEmpty() } <= 4 && p.all { it.code < 128 } }.distinct()
+            if (short.isEmpty()) { log("tags ${System.currentTimeMillis() - t0} ms: " + (if (to.isEmpty()) "no change" else "${to.size} item(s) changed")); return Translator.Quotes.restore(parts.joinToString(", ") { to[it] ?: it }, qs) ?: text }
             val e = embed(ix, short); val n = ix.names.size.coerceAtMost(ix.vec.size / DIM)
             for ((k, item) in short.withIndex()) {
                 var best = -1f; var bi = -1; val q = e[k]
@@ -104,8 +107,8 @@ object TagSnap {
                 if (bi >= 0 && best >= THR && !ix.names[bi].equals(item, ignoreCase = false)) to[item] = ix.names[bi]
             }
             val out = parts.joinToString(", ") { to[it] ?: it }
-            log("tags (EmbeddingGemma) ${System.currentTimeMillis() - t0} ms: " + (if (to.isEmpty()) "no change" else "${to.size} changed"))
-            out
+            log("tags (EmbeddingGemma) ${System.currentTimeMillis() - t0} ms: " + (if (to.isEmpty()) "no change" else "${to.size} item(s) changed"))
+            Translator.Quotes.restore(out, qs) ?: text
         }.getOrElse { log("tags failed: ${it.message}"); text }
     }
 }

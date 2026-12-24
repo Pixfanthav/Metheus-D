@@ -10,13 +10,13 @@
     <string name="terms_english_only">"Условия ниже показаны только на английском."</string>
     <string name="read_the_full_license_and">"Полный текст лицензии и уведомлений"</string>
     <string name="this_app">"Это приложение"</string>
-    <string name="kroma_is_free_software_under">"Metheus-D — свободное ПО под лицензией GNU General Public License v3."</string>
+    <string name="kroma_is_free_software_under">"Metheus — свободное ПО под лицензией GNU General Public License v3."</string>
     <string name="models_and_components">"Модели и компоненты"</string>
     <string name="krea_2_model_license">"Лицензия модели Krea 2"</string>
     <string name="krea_ai_s_license_for">"Лицензия Krea.ai на модель Krea 2. Она относится к модели, а не к исходному коду приложения."</string>
     <string name="anima_model_license">"Лицензия модели Anima"</string>
     <string name="circlestone_labs_license_for_the">"Лицензия CircleStone Labs на модель Anima. Она относится к модели, а не к исходному коду приложения."</string>
-    <string name="this_phone_s_chip_is">"Чип этого телефона, %1$s, не поддерживается. Metheus работает на Snapdragon с NPU Hexagon v73, v75, v79 или v81: 8 Gen 2, 8s Gen 3, 7+ Gen 3 (v73), 8 Gen 3 (v75), 8 Elite (v79) и 8 Elite Gen 5 / 8 Gen 5 (v81). Движок собирается отдельно для каждого поколения NPU."</string>
+    <string name="this_phone_s_chip_is">"Чип этого телефона, %1$s, не поддерживается этой редакцией. Для телефонов на Snapdragon есть приложение Metheus."</string>
     <string name="send_the_log">"Отправить журнал"</string>
     <string name="download_on_wi_fi_only">"Загружать только по Wi-Fi"</string>
     <string name="free_storage">"Свободно %1$s"</string>
@@ -42,8 +42,10 @@
     <string name="frees_they_can_be_downloaded">"Освободится %1$s. Позже можно загрузить снова."</string>
     <string name="remove">"Удалить"</string>
     <string name="pause">"Пауза"</string>
+    <string name="resume_download">"Продолжить"</string>
+    <string name="download_paused">"Загрузка приостановлена. «Продолжить» докачает с того же места."</string>
+    <string name="download_canceled">"Загрузка отменена."</string>
     <string name="not_enough_storage_to_download">"Недостаточно места: нужно загрузить %1$s, свободно %2$s."</string>
-    <string name="about_min_left">" · осталось около %1$s мин"</string>
     <string name="models_are_ready">"Модели готовы"</string>
     <string name="paused_press_again_to_resume">"Пауза. Нажмите ещё раз, чтобы продолжить с того же места."</string>
     <string name="models">"Модели"</string>
@@ -65,12 +67,10 @@
     <string name="upscale_2">"Увеличить ×2"</string>
     <string name="settings">"Настройки"</string>
     <string name="aspect_ratio">"Соотношение сторон"</string>
-    <string name="m_s">"%1$s мин %2$s с"</string>
-    <string name="s">"%1$s с"</string>
     <string name="stop">"Стоп"</string>
     <string name="battery_at_stopped_charge_the">"Заряд %1$s%%. Остановлено: зарядите телефон и запустите снова."</string>
     <string name="picture">"Картинка %1$s/%2$s · "</string>
-    <string name="step_about_left">"шаг %1$s/%2$s · %3$s%% · осталось около %4$s"</string>
+    <string name="step_about_left">"шаг %1$s/%2$s · %3$s%% · %4$s"</string>
     <string name="stopped_nothing_saved_under_half">"Остановлено. Ничего не сохранено: выполнено меньше половины шагов."</string>
     <string name="decoding">"Декодирование…"</string>
     <string name="done_in_seed">"Готово за %1$s · сид %2$s"</string>
@@ -101,7 +101,7 @@
     <string name="ratio_not_available">"Это соотношение сторон недоступно для %1$s."</string>
     <string name="save">"Сохранить"</string>
     <string name="save_n">"Сохранить все (%1$s)"</string>
-    <string name="saved_to_gallery">"Сохранено в Pictures/Metheus: %1$s."</string>
+    <string name="saved_to_gallery">"Сохранено в Pictures/%2$s: %1$s."</string>
     <string name="not_saved_yet">"Ещё не сохранено: нажмите «Сохранить», чтобы оставить картинку."</string>
     <string name="picture_s_ready">"Готово картинок: %1$s"</string>
     <string name="uninstall_deletes_models">"Модели хранятся внутри приложения. При удалении Metheus они тоже удаляются."</string>
@@ -205,7 +205,7 @@
     <string name="large">"бол."</string>
     <string name="eraser">"Ластик"</string>
     <string name="paint">"Кисть"</string>
-    <string name="paint_over_what_to_redraw">"Закрасьте то, что нужно перерисовать."</string>
+    <string name="paint_over_what_to_redraw">"Закрасьте то, что нужно перерисовать. Двумя пальцами можно увеличить."</string>
     <string name="clear">"Очистить"</string>
     <string name="no_mask">"Без маски"</string>
     <string name="ui_preview_this_phone_cannot_run">"Предпросмотр интерфейса: этот телефон не может запускать модели, поэтому изображение не создаётся."</string>
@@ -219,9 +219,8 @@
     <string name="decoding_the_audio">"Декодирование звука"</string>
     <string name="yue_song_so_far">"%s песни"</string>
     <string name="yue_elapsed">"прошло %s"</string>
-    <string name="yue_left">"осталось ~%s"</string>
     <string name="yue_tokens">"%,d токенов"</string>
-    <string name="done_s_seed_d_saved_to_2" formatted="false">"Готово за %s · сид %d · сохранено в Music/Metheus"</string>
+    <string name="done_s_seed_d_saved_to_2" formatted="false">"Готово за %s · сид %d · сохранено в Music/%s"</string>
     <string name="translated_by_plamo_s" formatted="false">"Перевод PLaMo: %s"</string>
     <string name="saved">"Сохранено"</string>
     <string name="fit_to_screen">"Вписать в экран"</string>
@@ -274,7 +273,7 @@
     <string name="could_not_get_it_ready_s" formatted="false">"Не удалось подготовить: %s"</string>
     <string name="downloading_s_d_d_mb" formatted="false">"Загрузка %s: %d / %d МБ"</string>
     <string name="bring_in_a_model">"Добавить модель"</string>
-    <string name="an_anima_krea_2_moss_image">"Дообученная Anima, Krea 2 или MOSS-Image в .safetensors преобразуется на телефоне для движка. Преобразованная модель занимает примерно размер файла (Q8 — половину, Q4 — четверть); скачанная из сети хранит загрузку до конца преобразования, так что на это время нужно примерно вдвое больше. Текстовый энкодер и VAE остаются встроенными. Модели без турбо нужны больше шагов (обычно 20–30) и свои настройки сэмплера."</string>
+    <string name="an_anima_krea_2_moss_image">"Дообученная Anima или FLUX.2 Klein 4B в .safetensors преобразуется на телефоне для движка. Преобразованная модель занимает примерно размер файла (Q8 — половину, Q4 — четверть); скачанная из сети хранит загрузку до конца преобразования, так что на это время нужно примерно вдвое больше. Текстовый энкодер и VAE остаются встроенными. Модели без турбо нужны больше шагов (обычно 20–30) и свои настройки сэмплера."</string>
     <string name="import_a_model_file">"Импорт файла модели"</string>
     <string name="find_a_model_online">"Найти модель в сети"</string>
     <string name="as_they_run_nothing_written">"На лету (без записи файлов)"</string>
@@ -286,7 +285,7 @@
     <string name="none_of_its_files_is_in" formatted="false">"Нет файлов в поддерживаемом формате: %s"</string>
     <string name="fp16_as_made">"fp16 (как есть)"</string>
     <string name="q8_half_the_size">"Q8 (вдвое меньше)"</string>
-    <string name="int8_half_the_size_faster">"INT8 (вдвое меньше, быстрее на NPU)"</string>
+    <string name="int8_half_the_size_faster">"INT8 (вдвое меньше)"</string>
     <string name="int8_copy_of_a_downloaded_model">"INT8-копия загруженной модели"</string>
     <string name="no_downloaded_fp16_model_to_convert">"Нет загруженной модели fp16 для копирования (Anima, Krea 2, MOSS-Image или FLUX.2 Klein)."</string>
     <string name="q4_a_quarter_lower_quality">"Q4 (вчетверо меньше, хуже)"</string>
@@ -302,7 +301,7 @@
     <string name="s_the_fine_tunes_need_its" formatted="false">"%s: дообученным моделям нужны её текстовый энкодер и VAE. В Настройки → Модели скачайте %s (снимите «Встроенная модель», чтобы взять только энкодер и VAE)."</string>
     <string name="no_model_to_draw_with_bring">"Нет модели для генерации: импортируйте дообученную модель (расширенный режим → шестерёнка рядом с моделью) или скачайте встроенную заново."</string>
     <string name="delete_an_imported_model">"Удалить импортированную модель"</string>
-    <string name="pick_what_to_save_save_button">"Сохранять выбранное (кнопка «Сохранить»)"</string>
+    <string name="pick_what_to_save_save_button">"Хранить в приложении, сохранять выбранные (кнопка «Сохранить», удерживайте, чтобы выбрать папку)"</string>
     <string name="save_every_picture_automatically">"Сохранять всё автоматически"</string>
     <string name="saving_pictures">"Сохранение картинок"</string>
     <string name="you_can_change_this_in_settings">"Это можно изменить в настройках."</string>
@@ -324,7 +323,7 @@
     <string name="read_from_a_picture">"Взять из картинки"</string>
     <string name="save_the_current_one">"Сохранить текущее"</string>
     <string name="negative_prompt_used_when_cfg_1">"Негативный промпт (действует при CFG &gt; 1 в расширенных настройках)"</string>
-    <string name="this_model_samples_in_its_own">"Эта модель сэмплирует своим фиксированным способом (YuE2 — способом самой музыкальной модели). Настройки сэмплера применяются к другим моделям."</string>
+    <string name="this_model_samples_in_its_own">"Эта модель сэмплирует своим фиксированным способом. Настройки сэмплера применяются к другим моделям."</string>
     <string name="these_apply_to_moss_image_turbo">"Для MOSS-Image. «Turbo 8 steps» и «Turbo 4 steps» — турбо HaDeS (LoRA поверх модели; Euler, shift 5, CFG 1 фиксированы; 8 шагов чище, 4 примерно вдвое быстрее). Остальные запускают модель как выпущена (SFT или её дообучение): обычно CFG 3, shift 5, 20–50 шагов. CFG больше 1 считает модель дважды за шаг."</string>
     <string name="these_apply_to_krea_2_the">"Для Krea 2. «Krea Turbo» в планировщике — расписание, на котором дистиллировали турбо-модель. Krea 2 Turbo дистиллирована под Euler на нём с CFG 1: прочее — для не-турбо Krea 2 (raw) или для проб. CFG больше 1 считает модель дважды за шаг."</string>
     <string name="these_apply_to_anima_a_turbo">"Для Anima. Турбо-модель дистиллирована под настройки по умолчанию (ER-SDE, simple): другие обычно ухудшают её и нужны для дообученных моделей без турбо."</string>
@@ -362,6 +361,25 @@
     <string name="tap_the_arrow_for_options">"Нажмите ▾ у модели, чтобы увидеть её параметры, например формат весов (FP16, INT8, Q4). Можно не скачивать встроенную модель, а взять только VAE и энкодеры и подключить дообученные модели в Настройки → Расширенный режим."</string>
     <string name="waiting_for_the_npu">"NPU пока не открылся. Повтор через %1$s с…"</string>
     <string name="opt_auto_save">"Сохранять в галерею автоматически"</string>
+    <string name="opt_auto_translate">"Переводить промпт на английский при генерации"</string>
+    <string name="start_mode_edit">"Редактировать"</string>
+    <string name="include_edit_files" formatted="false">"Включить редактирование (по образцам, +%s)"</string>
+    <string name="album">"Альбом"</string>
+    <string name="model_version">"Версия: "</string>
+    <string name="yue_steps_title">"Шаги диффузии звука (меньше — быстрее; исходно 32)"</string>
+    <string name="album_more">"Ещё"</string>
+    <string name="album_empty">"Пока нет изображений. Здесь появятся сохранённые."</string>
+    <string name="album_all">"Все"</string>
+    <string name="album_favorites">"Избранное"</string>
+    <string name="album_model">"Модель"</string>
+    <string name="album_delete_n">"Удалить %d"</string>
+    <string name="album_share_n">"Поделиться %d"</string>
+    <string name="album_category">"Категория"</string>
+    <string name="album_note">"Сохранённые картинки (галерея и альбом приложения). Удерживайте, чтобы выбрать несколько."</string>
+    <string name="cat_none">"Без категории"</string>
+    <string name="cat_real">"Реализм"</string>
+    <string name="cat_anime">"Аниме"</string>
+    <string name="cat_other">"Другое"</string>
     <string name="opt_adult">"Контент для взрослых"</string>
     <string name="opt_extended">"Расширенный режим"</string>
     <string name="opt_diag">"Журнал диагностики"</string>
@@ -404,4 +422,79 @@
     <string name="opt_light">"Светлая тема"</string>
     <string name="trial_anima_first">"Пробная поддержка этого чипа. Сначала попробуйте Anima: если Anima здесь не работает, другие модели тоже не заработают."</string>
     <string name="info_finetune_s" formatted="false">"Дообученная модель: %s"</string>
+    <string name="reference_pictures_add_d" formatted="false">"Референсы (правка): %d · нажмите, чтобы добавить"</string>
+    <string name="up_to_3_references_remove_one">"Не больше 3 референсов: нажмите ✕ на картинке, чтобы убрать её"</string>
+    <string name="remove_this_reference">"Убрать этот референс"</string>
+    <string name="opt_battery_free">"Работать в фоне (без ограничения батареи)"</string>
+    <string name="battery_free_ask">"Некоторые телефоны останавливают фоновые приложения ради экономии батареи, из-за этого прерываются серии генераций и долгие загрузки. Разрешить Metheus работать без ограничения батареи?"</string>
+    <string name="edit_whole">"Весь результат"</string>
+    <string name="edit_changed_only">"Только изменённое"</string>
+    <string name="point_select">"Выбор касанием"</string>
+    <string name="point_select_reading">"Читаю картинку…"</string>
+    <string name="point_select_hint">"Коснитесь объекта, чтобы добавить его в маску. С ластиком касание убирает его."</string>
+    <string name="crop_free">"Свободно"</string>
+    <string name="crop_output">"Выход %1$s×%2$s"</string>
+    <string name="crop_hint">"Тяните внутри рамки, чтобы сдвинуть её, за угол или край, чтобы изменить размер."</string>
+    <string name="crop_this">"Обрезать"</string>
+    <string name="ext_ask_title">"Включить расширенный режим?"</string>
+    <string name="ext_ask_msg">"В расширенном режиме доступны сэмплер, планировщик, CFG, shift и негативный промпт, импорт дообученных моделей (с копией INT8) и показ температуры. Встроенные модели дистиллированы, поэтому часть значений для них фиксирована; у дообученных моделей настраивается всё. Это можно изменить позже в настройках."</string>
+    <string name="ext_ask_on">"Включить"</string>
+    <string name="ext_ask_later">"Не сейчас"</string>
+    <string name="tune_fixed_hint">"значения модели · нажмите для расширенного режима"</string>
+    <string name="saved_to_file">"Сохранено в файл."</string>
+    <string name="save_failed">"Не удалось сохранить."</string>
+    <string name="pictures_in_the_app">"Картинки в приложении"</string>
+    <string name="pictures_saved_elsewhere">"Уже сохранённые"</string>
+    <string name="pictures_not_saved">"Ещё не сохранённые"</string>
+    <string name="opt_keep_pictures">"Хранить созданные картинки в приложении (выкл.: пропадают после перезапуска)"</string>
+    <string name="keep_newest_pictures">"Хранить последние картинки, старые удаляются"</string>
+    <string name="saved_to_app_album">"Сохранено в альбом приложения: %1$s."</string>
+    <string name="album_delete_private">"Удалить из альбома приложения: %1$d? Это нельзя отменить."</string>
+    <string name="album_private">"Не показывать альбом в галерее телефона"</string>
+    <string name="album_private_note">"Сохранённые картинки остаются только внутри Metheus, не в галерее. При удалении Metheus они удаляются; нужное экспортируйте через «Поделиться»."</string>
+    <string name="album_move_in">"Перенести %1$d картинок Metheus из галереи в альбом приложения? Система спросит перед удалением из галереи."</string>
+    <string name="album_move">"Перенести"</string>
+    <string name="trash_desc">"Удалить изображение"</string>
+    <string name="trash_ask_title">"Удалить это изображение?"</string>
+    <string name="trash_saved_stays">"Копия, сохранённая в галерее или альбоме, останется."</string>
+    <string name="dont_ask_again">"Больше не спрашивать"</string>
+    <string name="picture_deleted">"Изображение удалено"</string>
+    <string name="album_cats_edit">"Изменить категории"</string>
+    <string name="album_cats_note">"Включённая категория не показывается во «Все» (видна по своей кнопке). До %1$d категорий, стандартные тоже можно удалить."</string>
+    <string name="album_cat_new">"Новая категория"</string>
+    <string name="album_cat_add">"Добавить"</string>
+    <string name="album_move_out">"Вернуть %1$d изображ. из альбома приложения в галерею телефона?"</string>
+    <string name="album_move_back">"Вернуть"</string>
+    <string name="album_keep_in_app">"Оставить в приложении"</string>
+    <string name="album_old_title">"Загрузить прежние изображения?"</string>
+    <string name="album_old_msg">"Изображения, сохранённые Metheus до этой установки (Pictures/%1$s в галерее), не видны в альбоме: без доступа к фото приложение видит только то, что сохранила эта установка. Разрешите на следующем экране только эту папку, и все они появятся здесь. Другие папки приложение не видит."</string>
+    <string name="album_old_load">"Загрузить"</string>
+    <string name="album_old_skip">"Не надо"</string>
+    <string name="album_old_button">"Загрузить прежние изображения"</string>
+    <string name="int8_from_low_bit">"INT8 · примерно вдвое больше файла, качество как у файла"</string>
+    <string name="album_select_all">"Выбрать все"</string>
+    <string name="album_move_in2">"Переместить %1$d изображ. Metheus из галереи в альбом приложения? Они будут удалены из галереи (система спросит один раз; если откажетесь, ничего не изменится). Позже, выключив это, их можно вернуть."</string>
+    <string name="album_not_now">"Не сейчас"</string>
+    <string name="trash_saved_goes">"Копия, сохранённая в галерее или альбоме, тоже удаляется."</string>
+    <string name="start_image_add">"+ Добавить начальное изображение (img2img)"</string>
+    <string name="start_image_change">"Сменить начальное изображение"</string>
+    <string name="start_image_remove">"Убрать начальное изображение"</string>
+    <string name="reference_add_none">"+ Добавить референсы (правка, до 3)"</string>
+    <string name="reference_add_more" formatted="false">"+ Добавить референс (%d/3)"</string>
+    <string name="point_by_thing">"MobileSAM (ИИ)"</string>
+    <string name="point_by_colour">"Похожий цвет"</string>
+    <string name="point_how_thing">"MobileSAM выделяет нажатый предмет целиком, по контуру."</string>
+    <string name="point_how_colour">"Выделяет связную область похожего цвета вокруг касания."</string>
+    <string name="point_no_sam">"Выделение по цвету: MobileSAM не загружен."</string>
+    <string name="local_api">"Локальный API изображений"</string>
+    <string name="local_api_on">"Локальный API изображений включён"</string>
+    <string name="opt_local_api">"Локальный API изображений (SillyTavern)"</string>
+    <string name="opt_local_api_hint">"Другие приложения запрашивают изображения по адресу http://127.0.0.1:%1$d. SillyTavern: Генерация изображений, источник Stable Diffusion WebUI (AUTOMATIC1111), этот адрес. Если в запросе не указано, использует модель, LoRA и шаги с этого экрана."</string>
+    <string name="opt_local_api_lan">"Также другие устройства в сети"</string>
+    <string name="opt_local_api_port">"Порт (от 1024 до 65535, по умолчанию 8081)"</string>
+    <string name="local_api_lan_warn">"Тогда любой в той же сети Wi-Fi сможет без пароля запрашивать изображения у этого телефона. Включайте только в доверенной сети."</string>
+    <string name="fixed_prompt">"Постоянный промпт"</string>
+    <string name="fixed_prompt_hint">"Только для этой модели, всегда ставится перед промптом"</string>
+    <string name="negative_prompt">"Негативный промпт"</string>
+    <string name="storage_unavailable">Память телефона сейчас недоступна. Закройте приложение и откройте его снова чуть позже.</string>
 </resources>

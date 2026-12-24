@@ -44,13 +44,13 @@ object Custom {
         val f = File(root(models), "$name/defaults.txt"); if (!f.isFile) return null
         val m = runCatching { f.readLines().mapNotNull { l -> l.split('=', limit = 2).takeIf { it.size == 2 }?.let { it[0].trim() to it[1].trim() } }.toMap() }.getOrNull() ?: return null
         val b = if (name.contains("turbo", true)) Advanced.TURBO else Advanced.BASE
-        return Advanced.Defaults(m["sampler"]?.takeIf { it in Advanced.SAMPLERS } ?: b.sampler, m["scheduler"]?.takeIf { it in Advanced.SCHEDULERS } ?: b.scheduler,
+        return Advanced.Defaults(m["sampler"]?.takeIf { it in Advanced.SAMPLERS_MOSS } ?: b.sampler, m["scheduler"]?.takeIf { it in Advanced.SCHEDULERS } ?: b.scheduler,
             m["shift"]?.toFloatOrNull() ?: b.shift, m["cfg"]?.toFloatOrNull() ?: b.cfg, m["steps"]?.toIntOrNull() ?: b.steps)
     }
     fun writeDefaults(dir: File, d: Advanced.Defaults) = runCatching {
         File(dir, "defaults.txt").writeText("sampler=${d.sampler}\nscheduler=${d.scheduler}\nshift=${d.shift}\ncfg=${d.cfg}\nsteps=${d.steps}\n") }
 
-    /** the engine folder that draws for [kind] ("anima" / "klein"): a chosen fine-tune in extended mode -- or in any mode when the
+    /** the engine folder that draws for [kind] ("anima" / "krea"): a chosen fine-tune in extended mode -- or in any mode when the
      *  built-in model is not on the phone (kept without it) -- else null (the bundle's) */
     fun engineDir(models: File, kind: String): File? {
         val n = Advanced.custom(kind).ifEmpty { return null }
@@ -67,8 +67,9 @@ object Custom {
         return list(models, kind).none { it.name == Advanced.custom(kind) && it.i8copy }
     }
 
-    /** the built-in model of [kind] is on the phone */
-    fun builtIn(models: File, kind: String) = File(models, "${kind}_bundle/engine/weights_b0.f16").exists()
+    /** the built-in model of [kind] is on the phone (SDXL keeps its UNet elsewhere than the DiT models' engine folder) */
+    fun builtIn(models: File, kind: String) = if (kind == "sdxl") File(models, "sdxl_bundle/unet/unet.w").exists()
+                                             else File(models, "${kind}_bundle/engine/weights_b0.f16").exists()
 
     /** the converted size of a checkpoint file of [bytes] stored as [srcFmt] (ModelSrc's names; unknown: 2 bytes a weight), in the
      *  chosen format: fp16 2 bytes a weight, Q8 17/16, Q4 9/16. An fp8 file grows to twice its size in fp16, an fp32 one halves */
@@ -84,8 +85,11 @@ object Custom {
         val outPer = when (Advanced.convertFormat) { "q8", "i8" -> 17.0 / 16; "q4" -> 9.0 / 16; else -> 2.0 }
         return (bytes / inPer * outPer).toLong()
     }
-    /** the downloaded models an INT8 copy can be made of: an fp16 bundle (no format.txt: not a Q8 / Q4 set) */
-    val I8_KINDS = listOf("anima", "klein")
+    /** the downloaded models an INT8 copy can be made of: an fp16 bundle (no format.txt: not a Q8 / Q4 set) of a DiT the engine runs
+     *  in INT8 (SDXL's UNet has no INT8 path) */
+    val I8_KINDS = listOf("anima", "krea", "moss", "klein", "klein9", "zimage")
+    /** kconv's name for a kind where it differs from the app's */
+    fun kconvKind(kind: String) = if (kind == "zimage") "zimg" else kind
     fun i8Source(models: File, kind: String): File? = File(models, "${kind}_bundle/engine").takeIf {
         kind in I8_KINDS && File(it, "weights_b0.f16").isFile && !File(it, "format.txt").exists() }
     fun blockCount(engine: File) = engine.listFiles()?.count { Regex("weights_b\\d+\\.f16").matches(it.name) } ?: 0
@@ -115,7 +119,7 @@ object Custom {
             // the engine's other files (embedders, final layer, klein.txt ...) as the bundle has them; only the blocks are converted
             src.listFiles()?.filter { it.isFile && !it.name.startsWith("weights_b") && it.name != "format.txt" }?.forEach { it.copyTo(File(out, it.name)) }
             progress(0, nb)
-            val pr = ProcessBuilder(File(libDir, "libkconv.so").absolutePath, "--f16-to-i8", kind, src.absolutePath, out.absolutePath, "4").redirectErrorStream(true).start()
+            val pr = ProcessBuilder(File(libDir, "libkconv.so").absolutePath, "--f16-to-i8", kconvKind(kind), src.absolutePath, out.absolutePath, "4").redirectErrorStream(true).start()
             p = pr
             val stopper = Thread { try { while (pr.isAlive) { if (stop()) { end(); break }; Thread.sleep(300) } } catch (_: InterruptedException) {} }.apply { isDaemon = true; start() }
             pr.inputStream.bufferedReader().forEachLine { l ->
@@ -126,7 +130,7 @@ object Custom {
             if (stop()) throw InterruptedException()
             if (code != 0 || done < nb || runCatching { File(out, "format.txt").readText().trim() }.getOrNull() != "i8")
                 throw IllegalStateException(tail.joinToString(" / ").ifEmpty { "converter exit $code" })
-            writeDefaults(dir, if (kind == "klein") Advanced.KLEIN_TURBO else Advanced.TURBO)
+            writeDefaults(dir, when (kind) { "krea" -> Advanced.KREA_TURBO; "moss" -> Advanced.MOSS_TURBO; "klein", "klein9" -> Advanced.KLEIN_TURBO; "zimage" -> Advanced.ZIMAGE_TURBO; else -> Advanced.TURBO })
             File(dir, I8COPY).writeText(""); File(dir, "kind.txt").writeText(kind); File(dir, UNFINISHED).delete()
         } catch (e: Throwable) { end(); dir.deleteRecursively(); throw e }
     }
@@ -144,7 +148,7 @@ object Custom {
 
     /**
      * Converts [src] (a path the converter process can open, or "-" for [input], a picked document's fd given as its stdin) into custom/[name].
-     * [progress] gets (blocks done, blocks); the result is the kind ("anima" / "klein"), or an exception with the converter's last words.
+     * [progress] gets (blocks done, blocks); the result is the kind ("anima" / "krea"), or an exception with the converter's last words.
      * A failed or stopped conversion leaves nothing behind.
      */
     fun convert(libDir: String, models: File, src: String, name: String, stop: () -> Boolean, input: android.os.ParcelFileDescriptor? = null, progress: (Int, Int) -> Unit): String {
@@ -154,12 +158,14 @@ object Custom {
         var p: Process? = null
         // the converter gone for good before its folder is deleted: asked first, then killed (it may sit in a read)
         fun end() { val q = p ?: return; q.destroy(); if (!q.waitFor(3, java.util.concurrent.TimeUnit.SECONDS)) { q.destroyForcibly(); q.waitFor(5, java.util.concurrent.TimeUnit.SECONDS) } }
-        val tail = ArrayDeque<String>(); var nb = 0; var done = 0; var kind = "anima"
+        val tail = ArrayDeque<String>(); var nb = 0; var done = 0; var kind = "anima"; var other: String? = null
         try {
             val out = File(dir, "engine").apply { mkdirs() }
             // marks the folder as the app's own work in progress: only such folders are ever cleaned up as unfinished
             File(dir, UNFINISHED).writeText("")
+            // SDXL: its text encoders' weights written over the built-in ones' copies (kconv, the bundle's te/clip_map.txt)
             val pb = ProcessBuilder(File(libDir, "libkconv.so").absolutePath, src, out.absolutePath, "4", fmt).redirectErrorStream(true)
+                .apply { environment()["KX_TE"] = File(models, "sdxl_bundle/te").absolutePath }
             // a picked document: its fd put on our fd 0 for the moment kconv starts, which inherits it as its stdin
             // (ProcessBuilder takes no fd, and reopening it by a /proc path is refused)
             val pr = if (input == null) pb.start() else synchronized(Custom) {
@@ -170,22 +176,22 @@ object Custom {
             }
             p = pr
             val stopper = Thread { try { while (pr.isAlive) { if (stop()) { end(); break }; Thread.sleep(300) } } catch (_: InterruptedException) {} }.apply { isDaemon = true; start() }
-            pr.inputStream.bufferedReader().forEachLine { l ->
+            try { pr.inputStream.bufferedReader().forEachLine { l ->
                 tail.addLast(l); if (tail.size > 4) tail.removeFirst()
-                Regex("(\\d+) blocks").find(l)?.let { nb = it.groupValues[1].toInt()
-                    kind = when { l.startsWith("FLUX.2 Klein") -> "klein"; l.startsWith("Krea") || l.startsWith("MOSS") || l.startsWith("SDXL") || l.startsWith("Z-Image") -> "other"; else -> "anima" }
-                    if (kind == "other") { tail.addLast(l.substringBefore(' ') + ": not a model this edition runs"); end() }
-                    progress(0, nb) }
+                Regex("(\\d+) blocks").find(l)?.let { nb = it.groupValues[1].toInt(); if (l.startsWith("Krea")) kind = "krea" else if (l.startsWith("MOSS")) kind = "moss" else if (l.startsWith("FLUX.2 Klein")) kind = "klein" else if (l.startsWith("SDXL")) kind = "sdxl" else if (l.startsWith("Z-Image")) kind = "zimage"
+                    val k = if (kind == "klein" && runCatching { File(out, "klein.txt").readText().trim().split(Regex("\\s+")).getOrNull(3) }.getOrNull() == "4096") "klein9" else kind
+                    if (k !in Limits.MODELS) { other = k; end() } else progress(0, nb) }
                 if (l.startsWith("block ") && l.contains("done")) progress(++done, nb)
-            }
+            } } catch (e: java.io.IOException) { if (other == null) throw e }
             val code = pr.waitFor(); stopper.join(1000)
             if (stop()) throw InterruptedException()
+            other?.let { throw IllegalStateException(tr(R.string.is_not_runnable_in_this, ModelKind.family(it))) }
             if (code != 0 || nb == 0 || done < nb) throw IllegalStateException(tail.joinToString(" / ").ifEmpty { "converter exit $code" })
-            if (kind == "other") throw IllegalStateException(tail.joinToString(" / "))
-            // a FLUX.2 Klein conversion: klein.txt ("klein nd ns kD") says the width; 4096 is the 9B, which this edition does not run
-            if (kind == "klein") {
+            // a FLUX.2 Klein conversion: klein.txt ("klein nd ns kD") says the width, 4096 is the 9B
+            if (kind == "klein") {   // unreadable: an error, not a 9B quietly recorded as the 4B
                 val kd = File(out, "klein.txt").readText().trim().split(Regex("\\s+")).getOrNull(3)?.toIntOrNull() ?: throw IllegalStateException("klein.txt unreadable")
-                if (kd == 4096) throw IllegalStateException("FLUX.2 Klein 9B: not a model this edition runs") }
+                if (kd == 4096) kind = "klein9" }
+            if (kind !in Limits.MODELS) throw IllegalStateException(tr(R.string.is_not_runnable_in_this, ModelKind.family(kind)))
             File(dir, "kind.txt").writeText(kind); File(dir, UNFINISHED).delete()
             return kind
         } catch (e: Throwable) { end(); dir.deleteRecursively(); throw e }

@@ -45,15 +45,18 @@ object Safety {
 
     fun youth(prompt: String) = norm(prompt).let { has(it, YOUTH) } || AGE.containsMatchIn(prompt)
 
-    /* What each refusal rests on, shown under it so the user knows it is a rule and whose rule it is -- per model: neither
-     * model's license asks for a content filter, so what is held back is the law's or the app's own choice and says so. */
+    /* What each refusal rests on, shown under it so the user knows it is a rule and whose rule it is -- per model, since only Krea 2's
+     * license asks for a content filter: Anima's (CircleStone Non-Commercial) does not, so what is held back from
+     * them is the app's own choice and says so. */
     /** sexual content with a minor: refused or discarded for every model */
     fun minorBasis(model: String) = when (model) {
+        "krea" -> tr(R.string.basis_krea_2_community_license_4)
         "anima" -> tr(R.string.basis_the_law_and_the_circlestone)
         else -> tr(R.string.basis_the_law_child_sexual_abuse)
     }
     /** adult content held back until the user confirms being an adult */
-    fun adultBasis(@Suppress("UNUSED_PARAMETER") model: String) = tr(R.string.basis_kroma_s_own_age_setting)
+    fun adultBasis(model: String) = if (model == "krea") minorBasis(model)
+        else tr(R.string.basis_kroma_s_own_age_setting)
 
     /** Why the prompt is refused (reason, then basis), or null. */
     fun refuse(prompt: String, model: String): String? {

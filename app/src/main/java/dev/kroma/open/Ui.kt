@@ -27,27 +27,6 @@ internal fun enabledInk(ink: Int) = ColorStateList(
     arrayOf(intArrayOf(-android.R.attr.state_enabled), intArrayOf()),
     intArrayOf(Color.argb(0x55, Color.red(ink), Color.green(ink), Color.blue(ink)), ink))
 
-/** [s] in a box over the foot of the screen for a few seconds (a tap takes it away); only one at a time. */
-internal fun MainActivity.banner(s: String) {
-    hideBanner()
-    val host = findViewById<ViewGroup>(android.R.id.content) ?: return
-    val box = TextView(this).apply {
-        tag = BANNER; text = s; textSize = 14f; setTextColor(INK); setPadding(px(18), px(14), px(18), px(14)); setLineSpacing(0f, 1.2f)
-        background = ripple(round(CARD, 16).apply { setStroke(px(1), ACCENT) }, 16); elevation = px(10).toFloat()
-        accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE; setOnClickListener { hideBanner() }
-    }
-    host.addView(box, android.widget.FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM).apply {
-        setMargins(px(14), 0, px(14), px(36)) })
-    // longer texts stay longer
-    box.postDelayed({ host.removeView(box) }, (3500L + s.length * 40L).coerceAtMost(9000L))
-}
-
-internal fun MainActivity.hideBanner() {
-    val host = findViewById<ViewGroup>(android.R.id.content) ?: return
-    host.findViewWithTag<View>(BANNER)?.let { host.removeView(it) }
-}
-private const val BANNER = "kroma-banner"
-
 /**
  * An on/off setting as a row: the name on the left, the switch on the right. [onWant] gets what the user asked for and returns
  * what the setting is after it (a setting that asks for a confirmation first returns the old value and calls the returned setter
@@ -111,4 +90,16 @@ internal fun MainActivity.dropdown(title: String, labels: List<String>, start: I
     }
     show(sel)
     return head to { i: Int -> show(i) }
+}
+
+/** One line always: a label wider than its view (long languages) is drawn smaller, down to 10 sp, instead of wrapping or being cut;
+ *  measured in bold so a chosen look fits too. Kept on later text changes (it measures at each layout). */
+internal fun TextView.fitOneLine(maxSp: Float) {
+    setSingleLine(); textSize = maxSp
+    addOnLayoutChangeListener { _, l, _, r, _, _, _, _, _ ->
+        val avail = r - l - paddingLeft - paddingRight; if (avail <= 0) return@addOnLayoutChangeListener
+        val k = resources.displayMetrics.scaledDensity; val pt = android.graphics.Paint(paint).apply { typeface = android.graphics.Typeface.DEFAULT_BOLD }
+        var sp = maxSp; while (sp > 10f && pt.apply { textSize = sp * k }.measureText(text.toString()) > avail) sp -= 0.5f
+        if (kotlin.math.abs(textSize - sp * k) > 0.5f) post { textSize = sp }
+    }
 }

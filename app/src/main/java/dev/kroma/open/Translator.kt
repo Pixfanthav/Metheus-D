@@ -74,9 +74,35 @@ object Translator {
             .append("<|plamo:tag|>output<|plamo:key|>lang<|plamo:val|>en<|plamo:msg|>").toString()
     }
 
-    /** src in English, or null (no language to translate from, no model, or the program failed: the caller keeps src) */
+    /** Quoted text (a sign's or a shirt's words) stays as written: each quoted piece, marks and all, goes to PLaMo as "QTEXTn"
+     *  and comes back after. Kept apart from the tag glossary, which matches only outside the quotes. (PC test, 7 prompts in
+     *  zh / ko / ja / ru: all quoted pieces kept this way, none when translated as they are.) */
+    object Quotes {
+        private val RE = Regex("“[^”]+”|\"[^\"]+\"|「[^」]+」|『[^』]+』|«[^»]+»|‘[^’]+’")
+        fun mark(i: Int) = "\"QTEXT${i + 1}\""
+        /** s with its quoted pieces swapped for marks, and the pieces */
+        fun protect(s: String): Pair<String, List<String>> {
+            val qs = RE.findAll(s).map { it.value }.toList(); if (qs.isEmpty()) return s to qs
+            var i = 0; return RE.replace(s) { mark(i++) } to qs
+        }
+        /** the pieces put back, or null when one of the marks did not come through */
+        fun restore(s: String, qs: List<String>): String? {
+            if (qs.indices.any { mark(it) !in s }) return null
+            var r = s; for ((i, q) in qs.withIndex()) r = r.replace(mark(i), q); return r
+        }
+    }
+
+    /** src in English, or null (no language to translate from, no model, or the program failed: the caller keeps src).
+     *  Quoted text stays as written ([Quotes]); if a mark is lost the prompt is translated again as it is (as before 0.11.3). */
     fun translate(ctx: Context, root: File, src: String, log: (String) -> Unit): String? {
         val lang = lang(src) ?: return null
+        val (bare, qs) = Quotes.protect(src)
+        if (qs.isEmpty() || lang(bare) == null) return if (qs.isEmpty()) run1(ctx, root, src, lang, log) else src   // only quoted words: nothing to translate
+        run1(ctx, root, bare, lang, log)?.let { out -> Quotes.restore(out, qs)?.let { return it }; log("translation: a quote mark was lost, translating as written") }
+        return run1(ctx, root, src, lang, log)
+    }
+
+    private fun run1(ctx: Context, root: File, src: String, lang: String, log: (String) -> Unit): String? {
         if (!present(root)) { log("translation: no PLaMo model (plamo/$GGUF)"); return null }
         val exe = File(ctx.applicationInfo.nativeLibraryDir, "libllamacomp.so"); if (!exe.isFile) { log("translation: libllamacomp.so missing"); return null }
         val t0 = System.currentTimeMillis()
@@ -88,6 +114,6 @@ object Translator {
             val out = p.inputStream.bufferedReader().readText()
             if (!p.waitFor(90, TimeUnit.SECONDS)) { p.destroyForcibly(); null }
             else out.substringBefore("[end of text]").substringBefore("<|plamo").trim().takeIf { it.isNotEmpty() }
-        }.getOrNull().also { log("translation $lang -> en (PLaMo) ${System.currentTimeMillis() - t0} ms: " + (it?.let { r -> "${r.length} chars" } ?: "failed")) }
+        }.getOrNull().also { log("translation $lang -> en (PLaMo) ${System.currentTimeMillis() - t0} ms: ${it?.let { t -> "${t.length} characters" } ?: "failed"}") }
     }
 }

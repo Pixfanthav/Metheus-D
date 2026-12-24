@@ -30,10 +30,14 @@ class GenService : Service() {
         else startForeground(ID_RUN, n)
         if (wake == null) wake = (getSystemService(Context.POWER_SERVICE) as PowerManager)
             .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "kroma:gen").apply { acquire(3 * 60 * 60 * 1000L) }
+        // a run that failed at once (a missing file) asked to stop before this ran: it is in the foreground now, so it may end
+        running = true
+        if (stopAsked) { stopForeground(STOP_FOREGROUND_REMOVE); stopSelf() }
         return START_NOT_STICKY
     }
 
     override fun onDestroy() {
+        running = false
         wake?.let { if (it.isHeld) it.release() }; wake = null
         super.onDestroy()
     }
@@ -41,6 +45,10 @@ class GenService : Service() {
     companion object {
         private const val CH_RUN = "gen_run"; private const val CH_DONE = "gen_done"
         private const val ID_RUN = 1; private const val ID_DONE = 2
+        /** Android ends the app when a service started with startForegroundService is stopped before it called startForeground
+         *  (ForegroundServiceDidNotStartInTimeException): a stop that comes first only marks it, and the service ends itself */
+        @Volatile private var running = false
+        @Volatile private var stopAsked = false
 
         private fun channels(ctx: Context) {
             val nm = ctx.getSystemService(NotificationManager::class.java)
@@ -60,6 +68,7 @@ class GenService : Service() {
         }
 
         fun start(ctx: Context) {
+            stopAsked = false
             runCatching { ctx.startForegroundService(Intent(ctx, GenService::class.java)) }
         }
 
@@ -69,7 +78,8 @@ class GenService : Service() {
 
         /** Ends the service; [doneText] non-null posts a separate "done" notification that stays. */
         fun stop(ctx: Context, doneText: String?) {
-            runCatching { ctx.stopService(Intent(ctx, GenService::class.java)) }
+            stopAsked = true
+            if (running) runCatching { ctx.stopService(Intent(ctx, GenService::class.java)) }
             if (doneText == null) return
             runCatching {
                 channels(ctx)

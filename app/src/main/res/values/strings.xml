@@ -10,13 +10,13 @@
     <string name="terms_english_only">""</string>
     <string name="read_the_full_license_and">"Read the full license and notices"</string>
     <string name="this_app">"This app"</string>
-    <string name="kroma_is_free_software_under">"Metheus-D is free software under the GNU General Public License v3."</string>
+    <string name="kroma_is_free_software_under">"Metheus is free software under the GNU General Public License v3."</string>
     <string name="models_and_components">"Models and components"</string>
     <string name="krea_2_model_license">"Krea 2 model license"</string>
     <string name="krea_ai_s_license_for">"Krea.ai's license for the Krea 2 model. It applies to the model, not to this app's source code."</string>
     <string name="anima_model_license">"Anima model license"</string>
     <string name="circlestone_labs_license_for_the">"CircleStone Labs' license for the Anima model. It applies to the model, not to this app's source code."</string>
-    <string name="this_phone_s_chip_is">"This phone's chip, %1$s, is not supported. Metheus runs on Snapdragon chips with a Hexagon v73, v75, v79 or v81 NPU: 8 Gen 2, 8s Gen 3, 7+ Gen 3 (v73), 8 Gen 3 (v75), 8 Elite (v79) and 8 Elite Gen 5 / 8 Gen 5 (v81). The engine is built separately for each NPU generation."</string>
+    <string name="this_phone_s_chip_is">"This phone's chip, %1$s, is not supported by this edition. For Snapdragon phones there is the Metheus app."</string>
     <string name="send_the_log">"Send the log"</string>
     <string name="download_on_wi_fi_only">"Download on Wi-Fi only"</string>
     <string name="free_storage">"Free storage %1$s"</string>
@@ -42,8 +42,11 @@
     <string name="frees_they_can_be_downloaded">"Frees %1$s. They can be downloaded again later."</string>
     <string name="remove">"Remove"</string>
     <string name="pause">"Pause"</string>
+    <string name="resume_download">"Resume"</string>
+    <string name="download_paused">"Download paused. Resume picks up where it stopped."</string>
+    <string name="download_canceled">"Download canceled."</string>
     <string name="not_enough_storage_to_download">"Not enough storage: %1$s to download, %2$s free."</string>
-    <string name="about_min_left">" · about %1$s min left"</string>
+    <string name="about_min_left" translatable="false">" · %1$sm left"</string>
     <string name="models_are_ready">"Models are ready"</string>
     <string name="paused_press_again_to_resume">"Paused. Press again to resume where it stopped."</string>
     <string name="models">"Models"</string>
@@ -65,12 +68,12 @@
     <string name="upscale_2">"Upscale ×2"</string>
     <string name="settings">"Settings"</string>
     <string name="aspect_ratio">"Aspect ratio"</string>
-    <string name="m_s">"%1$sm %2$ss"</string>
-    <string name="s">"%1$ss"</string>
+    <string name="m_s" translatable="false">"%1$sm %2$ss"</string>
+    <string name="s" translatable="false">"%1$ss"</string>
     <string name="stop">"Stop"</string>
     <string name="battery_at_stopped_charge_the">"Battery at %1$s%%. Stopped: charge the phone and start again."</string>
     <string name="picture">"Picture %1$s/%2$s · "</string>
-    <string name="step_about_left">"step %1$s/%2$s · %3$s%% · about %4$s left"</string>
+    <string name="step_about_left">"step %1$s/%2$s · %3$s%% · %4$s"</string>
     <string name="stopped_nothing_saved_under_half">"Stopped. Nothing saved: under half the steps were done."</string>
     <string name="decoding">"Decoding…"</string>
     <string name="done_in_seed">"Done in %1$s · seed %2$s"</string>
@@ -101,7 +104,7 @@
     <string name="ratio_not_available">"This aspect ratio is not available for %1$s."</string>
     <string name="save">"Save"</string>
     <string name="save_n">"Save all (%1$s)"</string>
-    <string name="saved_to_gallery">"Saved %1$s picture(s) to Pictures/Metheus."</string>
+    <string name="saved_to_gallery">"Saved %1$s picture(s) to Pictures/%2$s."</string>
     <string name="not_saved_yet">"Not saved yet: press Save to keep it."</string>
     <string name="picture_s_ready">"%1$s picture(s) ready"</string>
     <string name="uninstall_deletes_models">"Models are stored inside the app. Uninstalling Metheus deletes them too."</string>
@@ -205,7 +208,7 @@
     <string name="large">"large"</string>
     <string name="eraser">"Eraser"</string>
     <string name="paint">"Paint"</string>
-    <string name="paint_over_what_to_redraw">"Paint over what to redraw."</string>
+    <string name="paint_over_what_to_redraw">"Paint over what to redraw. Two fingers zoom in."</string>
     <string name="clear">"Clear"</string>
     <string name="no_mask">"No mask"</string>
     <string name="ui_preview_this_phone_cannot_run">"UI preview: this phone cannot run the models, so nothing is drawn."</string>
@@ -219,9 +222,9 @@
     <string name="decoding_the_audio">"Decoding the audio"</string>
     <string name="yue_song_so_far">"%s of song"</string>
     <string name="yue_elapsed">"%s elapsed"</string>
-    <string name="yue_left">"about %s left"</string>
+    <string name="yue_left" translatable="false">"%s left"</string>
     <string name="yue_tokens">"%,d tokens"</string>
-    <string name="done_s_seed_d_saved_to_2" formatted="false">"Done %s · seed %d · saved to Music/Metheus"</string>
+    <string name="done_s_seed_d_saved_to_2" formatted="false">"Done %s · seed %d · saved to Music/%s"</string>
     <string name="translated_by_plamo_s" formatted="false">"Translated by PLaMo: %s"</string>
     <string name="saved">"Saved"</string>
     <string name="fit_to_screen">"Fit to screen"</string>
@@ -274,7 +277,7 @@
     <string name="could_not_get_it_ready_s" formatted="false">"Could not get it ready: %s"</string>
     <string name="downloading_s_d_d_mb" formatted="false">"Downloading %s: %d / %d MB"</string>
     <string name="bring_in_a_model">"Bring in a model"</string>
-    <string name="an_anima_krea_2_moss_image">"An Anima, Krea 2, MOSS-Image or FLUX.2 Klein fine-tune in .safetensors is converted on the phone for the engine. The converted model takes about the file's size (Q8 half of it, Q4 a quarter); one found online also keeps its download until the conversion ends, so for a while about twice that. The text encoder and the VAE stay the built-in ones. A fine-tune that is not a turbo model needs more steps (often 20-30) and its own sampler settings."</string>
+    <string name="an_anima_krea_2_moss_image">"An Anima or FLUX.2 Klein 4B fine-tune in .safetensors is converted on the phone for the engine. The converted model takes about the file's size (Q8 half of it, Q4 a quarter); one found online also keeps its download until the conversion ends, so for a while about twice that. The text encoder and the VAE stay the built-in ones. A fine-tune that is not a turbo model needs more steps (often 20-30) and its own sampler settings."</string>
     <string name="import_a_model_file">"Import a model file"</string>
     <string name="find_a_model_online">"Find a model online"</string>
     <string name="as_they_run_nothing_written">"As they run (nothing written)"</string>
@@ -286,7 +289,7 @@
     <string name="none_of_its_files_is_in" formatted="false">"None of its files is in a format the converter reads yet: %s"</string>
     <string name="fp16_as_made">"fp16 (as made)"</string>
     <string name="q8_half_the_size">"Q8 (half the size)"</string>
-    <string name="int8_half_the_size_faster">"INT8 (half the size, faster on the NPU)"</string>
+    <string name="int8_half_the_size_faster">"INT8 (half the size)"</string>
     <string name="int8_copy_of_a_downloaded_model">"INT8 copy of a downloaded model"</string>
     <string name="no_downloaded_fp16_model_to_convert">"No downloaded fp16 model to copy (Anima, Krea 2, MOSS-Image or FLUX.2 Klein)."</string>
     <string name="q4_a_quarter_lower_quality">"Q4 (a quarter, lower quality)"</string>
@@ -302,7 +305,7 @@
     <string name="s_the_fine_tunes_need_its" formatted="false">"%s: the fine-tunes need its text encoder and VAE. In Settings → Models, download %s with \"Include the built-in model\" unticked."</string>
     <string name="no_model_to_draw_with_bring">"No model to draw with: bring in a fine-tune (the gear beside the model in extended mode) or download the built-in one again."</string>
     <string name="delete_an_imported_model">"Delete an imported model"</string>
-    <string name="pick_what_to_save_save_button">"Pick what to save (Save button)"</string>
+    <string name="pick_what_to_save_save_button">"Keep in the app, save what I pick (Save; hold it to pick a folder)"</string>
     <string name="save_every_picture_automatically">"Save every picture automatically"</string>
     <string name="saving_pictures">"Saving pictures"</string>
     <string name="you_can_change_this_in_settings">"You can change this in Settings."</string>
@@ -324,7 +327,7 @@
     <string name="read_from_a_picture">"Read from a picture"</string>
     <string name="save_the_current_one">"Save the current one"</string>
     <string name="negative_prompt_used_when_cfg_1">"Negative prompt (used when CFG &gt; 1, in the extended settings)"</string>
-    <string name="this_model_samples_in_its_own">"This model samples in its own fixed way (YuE2: the song model's own). The sampler settings apply to the other models."</string>
+    <string name="this_model_samples_in_its_own">"This model samples in its own fixed way. The sampler settings apply to the other models."</string>
     <string name="these_apply_to_moss_image_turbo">"These apply to MOSS-Image. 'Turbo 8 steps' and 'Turbo 4 steps' are the HaDeS turbo (a LoRA on the model, Euler, shift 5, CFG 1, all fixed; 8 steps draws cleaner, 4 is about twice as fast). The others run the model as it was released (SFT, or a fine-tune of it): usually CFG 3, shift 5, 20-50 steps. CFG above 1 runs the model twice a step."</string>
     <string name="these_apply_to_krea_2_the">"These apply to Krea 2. The scheduler's 'Krea Turbo' is the schedule the turbo model was distilled on. Krea 2 Turbo is distilled for Euler on it with CFG 1: other choices are for a Krea 2 that is not turbo (raw), or to try. CFG above 1 runs the model twice a step."</string>
     <string name="these_apply_to_anima_a_turbo">"These apply to Anima. A turbo model is distilled for its defaults (ER-SDE, simple): other choices are for fine-tunes that are not turbo models, and usually make a turbo model worse."</string>
@@ -362,6 +365,25 @@
     <string name="tap_the_arrow_for_options">"Tap ▾ on a model for its options, such as the weight format (FP16, INT8, Q4). You can also skip the built-in model, download only the VAE and encoders, and bring in fine-tunes under Settings → Extended mode."</string>
     <string name="waiting_for_the_npu">"The NPU did not open yet. Trying again in %1$s s…"</string>
     <string name="opt_auto_save">"Save to gallery automatically"</string>
+    <string name="opt_auto_translate">"Translate the prompt into English when generating"</string>
+    <string name="start_mode_edit">"Edit"</string>
+    <string name="include_edit_files" formatted="false">"Include the edit feature (reference pictures, +%s)"</string>
+    <string name="album">"Album"</string>
+    <string name="model_version">"Version: "</string>
+    <string name="yue_steps_title">"Sound steps (fewer is faster; 32 as made)"</string>
+    <string name="album_more">"More"</string>
+    <string name="album_empty">"No pictures yet. Saved pictures appear here."</string>
+    <string name="album_all">"All"</string>
+    <string name="album_favorites">"Favorites"</string>
+    <string name="album_model">"Model"</string>
+    <string name="album_delete_n">"Delete %d"</string>
+    <string name="album_share_n">"Share %d"</string>
+    <string name="album_category">"Category"</string>
+    <string name="album_note">"Saved pictures (gallery and app album). Hold one to select several."</string>
+    <string name="cat_none">"Uncategorized"</string>
+    <string name="cat_real">"Realistic"</string>
+    <string name="cat_anime">"Anime"</string>
+    <string name="cat_other">"Other"</string>
     <string name="opt_adult">"Adult content"</string>
     <string name="opt_extended">"Extended mode"</string>
     <string name="opt_diag">"Diagnosis log"</string>
@@ -404,4 +426,79 @@
     <string name="opt_light">"Light mode"</string>
     <string name="trial_anima_first">"Trial support on this chip. Try Anima first: if Anima fails here, the other models will not work either."</string>
     <string name="info_finetune_s" formatted="false">"Fine-tune: %s"</string>
+    <string name="reference_pictures_add_d" formatted="false">"Reference pictures (edit): %d · tap to add"</string>
+    <string name="up_to_3_references_remove_one">"Up to 3 reference pictures: tap ✕ on one to remove it"</string>
+    <string name="remove_this_reference">"Remove this reference"</string>
+    <string name="opt_battery_free">"Keep running in the background (no battery limit)"</string>
+    <string name="battery_free_ask">"Some phones stop apps in the background to save battery, which cuts off long batches and downloads. Allow Metheus to run without a battery limit?"</string>
+    <string name="edit_whole">"Whole result"</string>
+    <string name="edit_changed_only">"Changed part only"</string>
+    <string name="point_select">"Tap to select"</string>
+    <string name="point_select_reading">"Reading the picture…"</string>
+    <string name="point_select_hint">"Tap a thing to add it to the mask. With the eraser, a tap takes it out."</string>
+    <string name="crop_free">"Free"</string>
+    <string name="crop_output">"Output %1$s×%2$s"</string>
+    <string name="crop_hint">"Drag inside the frame to move it, a corner or an edge to size it."</string>
+    <string name="crop_this">"Crop"</string>
+    <string name="ext_ask_title">"Turn on extended mode?"</string>
+    <string name="ext_ask_msg">"Extended mode adds the sampler, scheduler, CFG, shift and negative prompt, importing fine-tuned models (with an INT8 copy) and temperature readouts. The built-in models are distilled, so some values stay fixed for them; fine-tuned models take all of them. You can change this later in Settings."</string>
+    <string name="ext_ask_on">"Turn on"</string>
+    <string name="ext_ask_later">"Not now"</string>
+    <string name="tune_fixed_hint">"this model\'s defaults · tap for extended mode"</string>
+    <string name="saved_to_file">"Saved to the file."</string>
+    <string name="save_failed">"Could not save."</string>
+    <string name="pictures_in_the_app">"Pictures kept in the app"</string>
+    <string name="pictures_saved_elsewhere">"Already saved"</string>
+    <string name="pictures_not_saved">"Not saved yet"</string>
+    <string name="opt_keep_pictures">"Keep generated pictures in the app (off: gone when the app restarts)"</string>
+    <string name="keep_newest_pictures">"Keep the newest pictures, older ones are deleted"</string>
+    <string name="saved_to_app_album">"Saved %1$s picture(s) to the app album."</string>
+    <string name="album_delete_private">"Delete %1$d picture(s) from the app album? This cannot be undone."</string>
+    <string name="album_private">"Keep the album out of the phone\'s gallery"</string>
+    <string name="album_private_note">"Saved pictures stay inside Metheus, not in the gallery. Uninstalling Metheus deletes them; share or export what you want to keep."</string>
+    <string name="album_move_in">"Move the %1$d Metheus picture(s) already in the gallery into the app album? The system asks before removing them from the gallery."</string>
+    <string name="album_move">"Move"</string>
+    <string name="trash_desc">"Delete the picture"</string>
+    <string name="trash_ask_title">"Delete this picture?"</string>
+    <string name="trash_saved_stays">"The copy saved in the gallery or the album stays."</string>
+    <string name="dont_ask_again">"Don\'t ask again"</string>
+    <string name="picture_deleted">"Picture deleted"</string>
+    <string name="album_cats_edit">"Edit categories"</string>
+    <string name="album_cats_note">"Switched on: kept out of All (its own button still shows it). Up to %1$d categories; built-in ones can be deleted too."</string>
+    <string name="album_cat_new">"New category"</string>
+    <string name="album_cat_add">"Add"</string>
+    <string name="album_move_out">"Move the %1$d picture(s) in the app album back to the phone\'s gallery?"</string>
+    <string name="album_move_back">"Move back"</string>
+    <string name="album_keep_in_app">"Keep in the app"</string>
+    <string name="album_old_title">"Bring in earlier pictures?"</string>
+    <string name="album_old_msg">"Pictures Metheus saved before this install (Pictures/%1$s in the gallery) are not in the album: without a photo permission the app sees only what this install saved. Allow that one folder in the next screen and they all show here. The app sees no other folder."</string>
+    <string name="album_old_load">"Bring them in"</string>
+    <string name="album_old_skip">"Don\'t"</string>
+    <string name="album_old_button">"Bring in earlier pictures"</string>
+    <string name="int8_from_low_bit">"INT8 · about twice the file's size, the file's quality"</string>
+    <string name="album_select_all">"Select all"</string>
+    <string name="album_move_in2">"Move the %1$d Metheus picture(s) in the gallery into the app album? They leave the gallery (the system asks once); if you say no there, nothing changes. Turning this off later can move them back."</string>
+    <string name="album_not_now">"Not now"</string>
+    <string name="trash_saved_goes">"Its copy saved in the gallery or the album is deleted too."</string>
+    <string name="start_image_add">"+ Add a start image (img2img)"</string>
+    <string name="start_image_change">"Change the start image"</string>
+    <string name="start_image_remove">"Remove the start image"</string>
+    <string name="reference_add_none">"+ Add reference pictures (edit, up to 3)"</string>
+    <string name="reference_add_more" formatted="false">"+ Add a reference (%d/3)"</string>
+    <string name="point_by_thing">"MobileSAM (AI)"</string>
+    <string name="point_by_colour">"Same colour"</string>
+    <string name="point_how_thing">"MobileSAM picks the whole thing you tap, by its outline."</string>
+    <string name="point_how_colour">"Picks the joined area of about the colour you tap."</string>
+    <string name="point_no_sam">"Picks by colour: MobileSAM is not downloaded."</string>
+    <string name="local_api">"Local picture API"</string>
+    <string name="local_api_on">"Local picture API on"</string>
+    <string name="opt_local_api">"Local picture API (SillyTavern)"</string>
+    <string name="opt_local_api_hint">"Other apps ask for pictures at http://127.0.0.1:%1$d. SillyTavern: Image Generation, source Stable Diffusion WebUI (AUTOMATIC1111), that address. Draws with the model, LoRAs and steps on this screen unless the request names its own."</string>
+    <string name="opt_local_api_lan">"Other devices on the network too"</string>
+    <string name="opt_local_api_port">"Port (1024 to 65535, normally 8081)"</string>
+    <string name="local_api_lan_warn">"Anyone on the same Wi-Fi network can then ask this phone for pictures, with no password. Turn it on only on a network you trust."</string>
+    <string name="fixed_prompt">"Fixed prompt"</string>
+    <string name="fixed_prompt_hint">"Always put before the prompt, for this model only"</string>
+    <string name="negative_prompt">"Negative prompt"</string>
+    <string name="storage_unavailable">The phone\'s storage is not available right now. Close the app and open it again in a moment.</string>
 </resources>

@@ -86,10 +86,11 @@ internal fun MainActivity.graphStart(model: String, prompt: String): Graph.Start
         Advanced.sampler, Advanced.scheduler, Advanced.cfg, Advanced.shift)
 }
 
-/** the image models the graph can run: installed ones, and Klein files that are on the phone though no pack lists them */
+/** the image models the graph can run: installed ones, and MOSS / Klein / SDXL files that are on the phone though no pack lists them */
 internal fun MainActivity.graphModels(): List<String> {
-    val have = models.installed(chip!!).filter { it.isModel && ModelKind.of(it.id) != null }.map { it.id }
-    val extra = listOfNotNull("klein".takeIf { KleinGen.present(models.root) })
+    val have = models.installed(chip!!).filter { it.isModel }.map { it.id }
+    val extra = listOfNotNull("moss".takeIf { MossGen.present(models.root) }, "klein".takeIf { KleinGen.present(models.root) },
+        "klein9".takeIf { KleinGen.present(models.root, "klein9_bundle") }, "sdxl".takeIf { SdxlGen.present(models.root) })
     return have + extra.filter { it !in have }
 }
 
@@ -123,8 +124,8 @@ internal fun MainActivity.editNode(n: Graph.Node, done: () -> Unit) {
             val se = field(EditText(this).apply { setText(strengthText(n.p["strength"]?.toIntOrNull() ?: 100)); setSingleLine(); inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL or InputType.TYPE_NUMBER_FLAG_SIGNED })
             box.addView(se); strengthField = se
             // how every LoRA reaches the model (one setting for the app, the same as the LoRA list's)
-            var mb: android.widget.Button? = null
-            mb = button(loraModeLabel()) { pickLoraMode { mb?.text = loraModeLabel() } }; box.addView(mb) }
+            if (Limits.LORA_BAKE) { var mb: android.widget.Button? = null
+                mb = button(loraModeLabel()) { pickLoraMode { mb?.text = loraModeLabel() } }; box.addView(mb) } }
         "prompt", "negative" -> { val e = field(EditText(this).apply { setText(n.p["text"]); minLines = 3; gravity = Gravity.TOP }); fields["text"] = e; box.addView(e) }
         "size", "vaeenc" -> { num("w", tr(R.string.width)); num("h", tr(R.string.height))
             // the app's sizes (the plain screen's ratios), a tap filling both
@@ -144,15 +145,15 @@ internal fun MainActivity.editNode(n: Graph.Node, done: () -> Unit) {
             box.addView(row(numCol("denoise", tr(R.string.denoise_with_vae_encode), true)))
             run {
                 box.addView(row(numCol("cfg", "CFG", true), numCol("shift", "Shift", true)))
-                Advanced.SAMPLERS.let { sl -> pick("sampler", tr(R.string.sampler), sl, sl.map { samplerLabel(it) }, perRow = 2) }
-                Advanced.SCHEDULERS.let { sl -> pick("scheduler", tr(R.string.scheduler), sl, sl.map { Advanced.schedLabel(it) }) }
+                (if (gm == "moss") Advanced.SAMPLERS_MOSS else Advanced.SAMPLERS).let { sl -> pick("sampler", tr(R.string.sampler), sl, sl.map { samplerLabel(it) }, perRow = 2) }
+                (if (gm == "krea") Advanced.SCHEDULERS_KREA else Advanced.SCHEDULERS).let { sl -> pick("scheduler", tr(R.string.scheduler), sl, sl.map { Advanced.schedLabel(it) }) }
             }
         }
         "startimg" -> {
             val f = n.p["path"]?.let { File(it) }?.takeIf { it.isFile }
             f?.let { thumbOf(it, px(220)) }?.let { b -> box.addView(ImageView(this).apply { setImageBitmap(b); adjustViewBounds = true; maxHeight = px(220) }) }
             box.addView(button(if (f == null) tr(R.string.choose_a_picture) else tr(R.string.another_picture)) {
-                graphImageNode = n.id; startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("image/*"), PICK_GRAPH_IMAGE) })
+                graphImageNode = n.id; pickPictures(1, PICK_GRAPH_IMAGE) })
             if (f != null) box.addView(button(tr(R.string.clear_2)) { f.delete(); n.p["path"] = ""; graph?.let { Graph.save(graphFile(), it) }; route() })
         }
         "save" -> { val pic = lastBitmap
@@ -185,11 +186,12 @@ internal fun MainActivity.runGraph() {
         // img2img: the start image and the denoise, where the plain screen keeps them
         File(p.start).copyTo(imgStart(), true); prefs.edit().putInt("denoise", Math.round(p.denoise * 100).toInt()).apply()
     } else imgStart().delete()
-    // the size: sides in 16s, the area within the model's cap (the plain screen's sliders: Klein 2048²)
-    if (p.w % 16 != 0 || p.h % 16 != 0 || p.w.toDouble() * p.h > sizeCap(p.model)) {
+    // the size: sides in 16s, the area within the model's cap (the plain screen's sliders: Klein / MOSS 2048², SDXL 1.5 MP and its padding rule)
+    if ((p.w % 16 != 0 || p.h % 16 != 0 || p.w.toDouble() * p.h > sizeCap(p.model) || p.model == "sdxl" && sdxlFit(p.w to p.h) != (p.w to p.h))) {
         val c = sizeCap(p.model); val side = Math.sqrt(c).toInt()
-        status(tr(R.string.size_sides_in_multiples_of_16).format(side, side, "")); return }
-    if (p.model == "anima" && p.start.isNotEmpty() && p.denoise < 1.0 && !Wan21Vae.canEncode(models.root, p.w, p.h)) {
+        status(tr(R.string.size_sides_in_multiples_of_16).format(side, side,
+            if (p.model == "sdxl") tr(R.string.sdxl_d_d_fits).format(sdxlFit(p.w to p.h).first, sdxlFit(p.w to p.h).second) else "")); return }
+    if ((p.model == "krea" || p.model == "anima") && p.start.isNotEmpty() && p.denoise < 1.0 && !KreaGen.canEncode(models.root, p.w, p.h)) {
         status(tr(R.string.vae_encode_this_phone_has_no).format(p.w, p.h)); return }
     if (p.model !in graphModels()) { status(tr(R.string.is_not_runnable_in_this, p.model)); return }
     // Anima takes any size whose sides are multiples of 16 and whose tokens fit its blocks' rows (AnimaGen.accepts; the RoPE table is computed)
@@ -197,7 +199,7 @@ internal fun MainActivity.runGraph() {
         val n = AnimaGen.budget(File(models.root, "anima_bundle"))
         status(tr(R.string.anima_size_rule, n)); return }
     Safety.refuse(p.prompt, p.model)?.let { Logs.add("prompt refused by the filter"); status(it); return }
-    val tuned = ModelKind.of(p.model) != null
+    val tuned = p.model in setOf("anima", "krea", "moss", "klein", "klein9", "sdxl")
     if (tuned) Advanced.setCustom(p.model, p.custom.takeIf { c -> Custom.list(models.root, p.model).any { it.name == c } } ?: "")
     if (tuned) { Advanced.kind = p.model; Advanced.sampler = p.sampler; Advanced.scheduler = p.scheduler; Advanced.cfg = p.cfg.toFloat(); Advanced.shift = p.shift.toFloat(); Advanced.negative = p.negative }
     // the plain screen shows what the graph ran (both ways: a graph starts from the plain screen, the plain screen ends as the graph)

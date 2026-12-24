@@ -46,7 +46,7 @@ import dev.kroma.open.MainActivity.Companion.modelName
 internal fun MainActivity.language() {
     fun pick(code: String) { Lang.set(this, code); Logs.add("language ${code.ifEmpty { "system" }}"); route() }
     show(column(
-        text(getString(R.string.app_name), 26f, true),
+        text(Look.appName, 26f, true),
         note("Language · 언어 · 语言 · 語言 · 言語 · Язык · Idioma · Sprache · Langue"),
         button("English") { pick("en") },
         button("한국어") { pick("ko") },
@@ -93,6 +93,8 @@ internal fun MainActivity.notices() {
     fun body(t: String) = note(t, 12f).apply { setTextIsSelectable(true) }
     val v = column(
         head(tr(R.string.this_app)), body(tr(R.string.kroma_is_free_software_under)),
+        text(REPO_URL, 13f).apply { setTextColor(ACCENT); paintFlags = paintFlags or android.graphics.Paint.UNDERLINE_TEXT_FLAG
+            setOnClickListener { runCatching { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(REPO_URL))) } } },
         head(tr(R.string.models_and_components)), body(asset("NOTICE.txt")),
         head(tr(R.string.anima_model_license)),
         body(tr(R.string.circlestone_labs_license_for_the)),
@@ -115,6 +117,7 @@ internal fun MainActivity.unsupported() = show(column(*listOfNotNull(
     // the cut-down v73 chips: why, and that the log is what can change it (it carries the NPU's VTCM and its HMX self-test)
     Chip.cut()?.let { n -> note(tr(R.string.s_has_a_hexagon_npu_but).format(n)) },
     button(tr(R.string.send_the_log)) { bugReport() },
+    Chip.trialName()?.let { n -> button("Try $n (debug build, unverified)") { prefs.edit().putBoolean("trial_chip", true).apply(); recreate() } },
     // debug builds: the rest of the app's screens without the models, to check the layout and the wording on any phone
     if (BuildConfig.DEBUG) button(tr(R.string.ui_preview_debug_build_nothing_is)) {
         prefs.edit().putBoolean("ui_preview", true).putBoolean("setup_later", true).apply(); recreate() } else null).toTypedArray()))
@@ -156,10 +159,13 @@ internal fun MainActivity.setup() {
     }
     fun foldable(head: View, size: String, detail: View, extra: View? = null): View {
         val arrow = note("▾", 16f).apply { setPadding(px(8), px(8), px(4), px(8)) }
-        val top = if (extra == null) line(head, note(size, 14f), arrow) else line(head, note(size, 14f), extra, arrow)
+        // the name gets the whole row (the state and size beside it squeezed long names to a letter a line in de/ru), and the
+        // state · size goes under the name
+        val top = if (extra == null) line(head, arrow) else line(head, extra, arrow)
+        val sub = note(size, 13f).apply { setPadding(if (head is CheckBox) px(36) else px(6), 0, 0, px(6)) }
         val toggle = View.OnClickListener { val open = detail.visibility != View.VISIBLE; detail.visibility = if (open) View.VISIBLE else View.GONE; arrow.text = if (open) "▴" else "▾" }
-        arrow.setOnClickListener(toggle); if (head !is CheckBox) top.setOnClickListener(toggle)
-        return LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; addView(top); addView(detail) }
+        arrow.setOnClickListener(toggle); sub.setOnClickListener(toggle); if (head !is CheckBox) top.setOnClickListener(toggle)
+        return LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; addView(top); addView(sub); addView(detail) }
     }
     fun state(have: Boolean) = if (have) tr(R.string.downloaded) else tr(R.string.not_downloaded)
     fun section(title: String) = note(title, 12f).apply { setPadding(0, px(6), 0, 0) }
@@ -197,6 +203,23 @@ internal fun MainActivity.setup() {
                 .setOnCancelListener { b.isChecked = true }.show()
         }
     }
+    /* in a model's breakdown: its optional edit files (Krea 2: the vision tower that reads the reference pictures); leaving them
+       out deletes them from the phone if they are here, after asking */
+    fun editToggle(p: Models.Pack) = check(tr(R.string.include_edit_files, gb(models.editFiles(p.id).sumOf { it.size })), models.editOn(p.id)).apply {
+        setOnCheckedChangeListener { b, on ->
+            if (running) { b.isChecked = !on; return@setOnCheckedChangeListener }
+            if (on) { models.setEdit(p.id, true); relist(); return@setOnCheckedChangeListener }
+            val here = models.editFiles(p.id).filter { File(models.root, it.path).exists() }
+            if (here.isEmpty()) { models.setEdit(p.id, false); relist(); return@setOnCheckedChangeListener }
+            AlertDialog.Builder(this@setup).setTitle(tr(R.string.delete_from_this_phone, p.name))
+                .setMessage(tr(R.string.frees_it_can_be_downloaded, gb(here.sumOf { f -> File(models.root, f.path).length() })))
+                .setPositiveButton(tr(R.string.delete)) { _, _ ->
+                    here.forEach { f -> File(models.root, f.path).delete(); File(models.root, f.path + ".part").delete() }
+                    models.setEdit(p.id, false); Logs.add("edit files removed: ${p.id}"); relist() }
+                .setNegativeButton(tr(R.string.cancel)) { _, _ -> b.isChecked = true }
+                .setOnCancelListener { b.isChecked = true }.show()
+        }
+    }
     /* in a model's breakdown: the weight format of its built-in model (FP16 as made, the default; INT8 / Q4 smaller). Changing it
        downloads the other block files; the old ones go when the download starts (Models.applyFormats) */
     fun fmtName(f: String) = when (f) {
@@ -211,6 +234,16 @@ internal fun MainActivity.setup() {
             val fs = models.formats(p.id)
             AlertDialog.Builder(this@setup).setSingleChoiceItems(fs.map { fmtName(it) }.toTypedArray(), fs.indexOf(models.fmt(p.id))) { d, i ->
                 models.setFmt(p.id, fs[i]); Logs.add("weight format chosen ${p.id}: ${fs[i]}"); d.dismiss(); relist() }.show()
+        }
+    }
+    /* the built-in model's version (Anima Turbo 1.1 as shipped, or 1.0 / 1.2 from the manifest): a LoRA trained on one may suit another */
+    fun versionRow(p: Models.Pack): View = text(tr(R.string.model_version) + models.ver(p.id) + "  ▾", 13f).apply {
+        setTextColor(ACCENT); setPadding(px(6), px(8), px(2), px(8))
+        setOnClickListener {
+            if (running) return@setOnClickListener
+            val vs = models.versions(p.id)
+            AlertDialog.Builder(this@setup).setSingleChoiceItems(vs.mapIndexed { i, v -> if (i == 0) "$v (${tr(R.string.recommended)})" else v }.toTypedArray(), vs.indexOf(models.ver(p.id))) { d, i ->
+                models.setVer(p.id, vs[i]); Logs.add("model version chosen ${p.id}: ${vs[i]}"); d.dismiss(); relist() }.show()
         }
     }
     /* the text encoder's own format: FP16 as made (the default) or Q8, apart from the image model's (Models.teFmt) */
@@ -242,8 +275,10 @@ internal fun MainActivity.setup() {
                 val onPhone = files.isNotEmpty() && models.missing(files).size < files.size      // all of it or part of it
                 val detail = breakdown(p.groups, files)
                 if (isModel && models.allFilesOf(p.id, c).any { models.isBase(it) }) detail.addView(baseToggle(p))
+                if (isModel && models.versions(p.id).size > 1) detail.addView(versionRow(p))
                 if (isModel && models.formats(p.id).size > 1) detail.addView(formatRow(p))
                 if (isModel && models.teFormats(p.id).size > 1) detail.addView(teFormatRow(p))
+                if (isModel && models.hasEdit(p.id)) detail.addView(editToggle(p))
                 picks.addView(foldable(cb, state(need == 0L) + gb(files.sumOf { it.size }), detail, if (onPhone) deleteLink(p) else null))
             }
         }
@@ -285,7 +320,7 @@ internal fun MainActivity.setup() {
         }
         pb.visibility = View.VISIBLE
         running = true; stopRequested = false; go.text = tr(R.string.pause); boxes.values.forEach { it.isEnabled = false }
-        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON); GenService.start(this)
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON); GenService.start(this); offerBatteryFree()
         thread {
             try {
                 runCatching { models.fetchManifest() }       // a newer list if the server has one; the saved one otherwise
@@ -326,7 +361,6 @@ internal fun MainActivity.setup() {
         text(tr(R.string.models), 24f, true),
         note(c.title + if (c.isTested) "" else tr(R.string.beta), 14f),
         // 8s Gen 3: every model it is offered is a trial on the int8-only path; Anima is the one known to fit its VTCM
-        *(if (c.soc == "SM8635") arrayOf(note(tr(R.string.trial_anima_first))) else emptyArray()),
         note(tr(R.string.kroma_downloads_the_unquantized_fp16)),
         note(tr(R.string.tap_the_arrow_for_options)),
         card(picks, sumTv),

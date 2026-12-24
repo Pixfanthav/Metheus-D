@@ -10,13 +10,13 @@
     <string name="terms_english_only">"Die folgenden Bedingungen werden nur auf Englisch angezeigt."</string>
     <string name="read_the_full_license_and">"Vollständige Lizenz und Hinweise lesen"</string>
     <string name="this_app">"Diese App"</string>
-    <string name="kroma_is_free_software_under">"Metheus-D ist freie Software unter der GNU General Public License v3."</string>
+    <string name="kroma_is_free_software_under">"Metheus ist freie Software unter der GNU General Public License v3."</string>
     <string name="models_and_components">"Modelle und Komponenten"</string>
     <string name="krea_2_model_license">"Lizenz des Modells Krea 2"</string>
     <string name="krea_ai_s_license_for">"Die Lizenz von Krea.ai für das Modell Krea 2. Sie gilt für das Modell, nicht für den Quellcode dieser App."</string>
     <string name="anima_model_license">"Lizenz des Modells Anima"</string>
     <string name="circlestone_labs_license_for_the">"Die Lizenz von CircleStone Labs für das Modell Anima. Sie gilt für das Modell, nicht für den Quellcode dieser App."</string>
-    <string name="this_phone_s_chip_is">"Der Chip dieses Telefons, %1$s, wird nicht unterstützt. Metheus läuft auf Snapdragon-Chips mit Hexagon-NPU v73, v75, v79 oder v81: 8 Gen 2, 8s Gen 3, 7+ Gen 3 (v73), 8 Gen 3 (v75), 8 Elite (v79) und 8 Elite Gen 5 / 8 Gen 5 (v81). Die Engine wird für jede NPU-Generation separat gebaut."</string>
+    <string name="this_phone_s_chip_is">"Der Chip dieses Telefons, %1$s, wird von dieser Ausgabe nicht unterstützt. Für Snapdragon-Telefone gibt es die App Metheus."</string>
     <string name="send_the_log">"Protokoll senden"</string>
     <string name="download_on_wi_fi_only">"Nur per WLAN herunterladen"</string>
     <string name="free_storage">"Freier Speicher %1$s"</string>
@@ -42,8 +42,10 @@
     <string name="frees_they_can_be_downloaded">"Gibt %1$s frei. Sie können später erneut heruntergeladen werden."</string>
     <string name="remove">"Entfernen"</string>
     <string name="pause">"Pause"</string>
+    <string name="resume_download">"Fortsetzen"</string>
+    <string name="download_paused">"Download pausiert. „Fortsetzen“ macht an derselben Stelle weiter."</string>
+    <string name="download_canceled">"Download abgebrochen."</string>
     <string name="not_enough_storage_to_download">"Nicht genug Speicher: %1$s zu laden, %2$s frei."</string>
-    <string name="about_min_left">" · noch etwa %1$s Min."</string>
     <string name="models_are_ready">"Modelle sind bereit"</string>
     <string name="paused_press_again_to_resume">"Pausiert. Erneut drücken, um dort fortzufahren, wo es aufgehört hat."</string>
     <string name="models">"Modelle"</string>
@@ -65,12 +67,10 @@
     <string name="upscale_2">"Hochskalieren ×2"</string>
     <string name="settings">"Einstellungen"</string>
     <string name="aspect_ratio">"Seitenverhältnis"</string>
-    <string name="m_s">"%1$sm %2$ss"</string>
-    <string name="s">"%1$ss"</string>
     <string name="stop">"Stopp"</string>
     <string name="battery_at_stopped_charge_the">"Akku bei %1$s%%. Gestoppt: Telefon laden und neu starten."</string>
     <string name="picture">"Bild %1$s/%2$s · "</string>
-    <string name="step_about_left">"Schritt %1$s/%2$s · %3$s%% · noch etwa %4$s"</string>
+    <string name="step_about_left">"Schritt %1$s/%2$s · %3$s%% · %4$s"</string>
     <string name="stopped_nothing_saved_under_half">"Gestoppt. Nichts gespeichert: weniger als die Hälfte der Schritte war erledigt."</string>
     <string name="decoding">"Dekodieren…"</string>
     <string name="done_in_seed">"Fertig in %1$s · Seed %2$s"</string>
@@ -101,7 +101,7 @@
     <string name="ratio_not_available">"Dieses Seitenverhältnis ist für %1$s nicht verfügbar."</string>
     <string name="save">"Speichern"</string>
     <string name="save_n">"Alle speichern (%1$s)"</string>
-    <string name="saved_to_gallery">"%1$s Bild(er) in Pictures/Metheus gespeichert."</string>
+    <string name="saved_to_gallery">"%1$s Bild(er) in Pictures/%2$s gespeichert."</string>
     <string name="not_saved_yet">"Noch nicht gespeichert: Zum Behalten auf Speichern drücken."</string>
     <string name="picture_s_ready">"%1$s Bild(er) fertig"</string>
     <string name="uninstall_deletes_models">"Die Modelle liegen in der App. Beim Deinstallieren von Metheus werden sie ebenfalls gelöscht."</string>
@@ -205,7 +205,7 @@
     <string name="large">"groß"</string>
     <string name="eraser">"Radierer"</string>
     <string name="paint">"Malen"</string>
-    <string name="paint_over_what_to_redraw">"Übermale, was neu gezeichnet werden soll."</string>
+    <string name="paint_over_what_to_redraw">"Übermale, was neu gezeichnet werden soll. Mit zwei Fingern vergrößern."</string>
     <string name="clear">"Leeren"</string>
     <string name="no_mask">"Keine Maske"</string>
     <string name="ui_preview_this_phone_cannot_run">"UI-Vorschau: Dieses Telefon kann die Modelle nicht ausführen, daher wird nichts gezeichnet."</string>
@@ -219,9 +219,8 @@
     <string name="decoding_the_audio">"Audio wird dekodiert"</string>
     <string name="yue_song_so_far">"%s Song"</string>
     <string name="yue_elapsed">"%s vergangen"</string>
-    <string name="yue_left">"noch etwa %s"</string>
     <string name="yue_tokens">"%,d Tokens"</string>
-    <string name="done_s_seed_d_saved_to_2" formatted="false">"Fertig %s · Seed %d · in Music/Metheus gespeichert"</string>
+    <string name="done_s_seed_d_saved_to_2" formatted="false">"Fertig %s · Seed %d · in Music/%s gespeichert"</string>
     <string name="translated_by_plamo_s" formatted="false">"Übersetzt von PLaMo: %s"</string>
     <string name="saved">"Gespeichert"</string>
     <string name="fit_to_screen">"An Bildschirm anpassen"</string>
@@ -274,7 +273,7 @@
     <string name="could_not_get_it_ready_s" formatted="false">"Konnte nicht vorbereitet werden: %s"</string>
     <string name="downloading_s_d_d_mb" formatted="false">"%s wird heruntergeladen: %d / %d MB"</string>
     <string name="bring_in_a_model">"Modell importieren"</string>
-    <string name="an_anima_krea_2_moss_image">"Ein Fine-Tune von Anima, Krea 2, MOSS-Image oder FLUX.2 Klein als .safetensors wird auf dem Telefon für die Engine konvertiert. Das konvertierte Modell braucht etwa die Größe der Datei (Q8 die Hälfte, Q4 ein Viertel); eines aus dem Netz behält zudem seinen Download bis zum Ende der Konvertierung, sodass kurzzeitig etwa das Doppelte nötig ist. Textencoder und VAE bleiben die integrierten. Ein Fine-Tune, das kein Turbo-Modell ist, braucht mehr Schritte (oft 20-30) und eigene Sampler-Einstellungen."</string>
+    <string name="an_anima_krea_2_moss_image">"Ein Fine-Tune von Anima oder FLUX.2 Klein 4B als .safetensors wird auf dem Telefon für die Engine konvertiert. Das konvertierte Modell braucht etwa die Größe der Datei (Q8 die Hälfte, Q4 ein Viertel); eines aus dem Netz behält zudem seinen Download bis zum Ende der Konvertierung, sodass kurzzeitig etwa das Doppelte nötig ist. Textencoder und VAE bleiben die integrierten. Ein Fine-Tune, das kein Turbo-Modell ist, braucht mehr Schritte (oft 20-30) und eigene Sampler-Einstellungen."</string>
     <string name="import_a_model_file">"Modelldatei importieren"</string>
     <string name="find_a_model_online">"Modell online finden"</string>
     <string name="as_they_run_nothing_written">"Während des Laufs (nichts geschrieben)"</string>
@@ -286,7 +285,7 @@
     <string name="none_of_its_files_is_in" formatted="false">"Keine seiner Dateien hat ein Format, das der Konverter schon liest: %s"</string>
     <string name="fp16_as_made">"fp16 (wie erstellt)"</string>
     <string name="q8_half_the_size">"Q8 (halbe Größe)"</string>
-    <string name="int8_half_the_size_faster">"INT8 (halbe Größe, schneller auf der NPU)"</string>
+    <string name="int8_half_the_size_faster">"INT8 (halbe Größe)"</string>
     <string name="int8_copy_of_a_downloaded_model">"INT8-Kopie eines heruntergeladenen Modells"</string>
     <string name="no_downloaded_fp16_model_to_convert">"Kein heruntergeladenes fp16-Modell zum Kopieren (Anima, Krea 2, MOSS-Image oder FLUX.2 Klein)."</string>
     <string name="q4_a_quarter_lower_quality">"Q4 (ein Viertel, geringere Qualität)"</string>
@@ -302,7 +301,7 @@
     <string name="s_the_fine_tunes_need_its" formatted="false">"%s: Die Fine-Tunes brauchen dessen Textencoder und VAE. Lade unter Einstellungen → Modelle %s mit abgewähltem „Integriertes Modell einschließen“ herunter."</string>
     <string name="no_model_to_draw_with_bring">"Kein Modell zum Zeichnen: Importiere ein Fine-Tune (das Zahnrad neben dem Modell im erweiterten Modus) oder lade das integrierte erneut herunter."</string>
     <string name="delete_an_imported_model">"Importiertes Modell löschen"</string>
-    <string name="pick_what_to_save_save_button">"Wählen, was gespeichert wird (Schaltfläche Speichern)"</string>
+    <string name="pick_what_to_save_save_button">"In der App aufbewahren, Ausgewähltes speichern (Speichern; gedrückt halten für einen Ordner)"</string>
     <string name="save_every_picture_automatically">"Jedes Bild automatisch speichern"</string>
     <string name="saving_pictures">"Bilder speichern"</string>
     <string name="you_can_change_this_in_settings">"Du kannst das in den Einstellungen ändern."</string>
@@ -324,7 +323,7 @@
     <string name="read_from_a_picture">"Aus einem Bild lesen"</string>
     <string name="save_the_current_one">"Aktuelle speichern"</string>
     <string name="negative_prompt_used_when_cfg_1">"Negativer Prompt (verwendet bei CFG &gt; 1, in den erweiterten Einstellungen)"</string>
-    <string name="this_model_samples_in_its_own">"Dieses Modell sampelt auf seine eigene, feste Weise (YuE2: die des Song-Modells). Die Sampler-Einstellungen gelten für die anderen Modelle."</string>
+    <string name="this_model_samples_in_its_own">"Dieses Modell sampelt auf seine eigene, feste Weise. Die Sampler-Einstellungen gelten für die anderen Modelle."</string>
     <string name="these_apply_to_moss_image_turbo">"Diese gelten für MOSS-Image. „Turbo 8 steps“ und „Turbo 4 steps“ sind der HaDeS-Turbo (ein LoRA auf dem Modell, Euler, Shift 5, CFG 1, alles fest; 8 Schritte zeichnen sauberer, 4 sind etwa doppelt so schnell). Die anderen lassen das Modell so laufen, wie es veröffentlicht wurde (SFT oder ein Fine-Tune davon): meist CFG 3, Shift 5, 20-50 Schritte. CFG über 1 lässt das Modell pro Schritt zweimal laufen."</string>
     <string name="these_apply_to_krea_2_the">"Diese gelten für Krea 2. Der Scheduler „Krea Turbo“ ist der Zeitplan, auf dem das Turbo-Modell destilliert wurde. Krea 2 Turbo ist darauf für Euler mit CFG 1 destilliert: Andere Auswahlen sind für ein Krea 2 ohne Turbo (roh) oder zum Ausprobieren. CFG über 1 lässt das Modell pro Schritt zweimal laufen."</string>
     <string name="these_apply_to_anima_a_turbo">"Diese gelten für Anima. Ein Turbo-Modell ist auf seine Standardwerte (ER-SDE, simple) destilliert: Andere Auswahlen sind für Fine-Tunes, die keine Turbo-Modelle sind, und verschlechtern ein Turbo-Modell meist."</string>
@@ -350,7 +349,7 @@
     <string name="basis_krea_2_community_license_4">"Grundlage: Krea 2 Community License §4.2 und die Acceptable Use Policy von Krea. Volltext: Einstellungen → Lizenz und Hinweise."</string>
     <string name="basis_the_law_and_the_circlestone">"Grundlage: das Gesetz und die CircleStone Non-Commercial License §4(a)(iv), die Darstellungen sexuellen Kindesmissbrauchs verbietet. Volltext: Einstellungen → Lizenz und Hinweise."</string>
     <string name="basis_the_law_child_sexual_abuse">"Grundlage: das Gesetz (Darstellungen sexuellen Kindesmissbrauchs)."</string>
-    <string name="basis_kroma_s_own_age_setting">"Grundlage: Metheus' eigene Alterseinstellung, nicht die Modelllizenz: Inhalte für Erwachsene werden angezeigt, sobald ein Erwachsener sie in den Einstellungen einschaltet."</string>
+    <string name="basis_kroma_s_own_age_setting">"Grundlage: Metheuss eigene Alterseinstellung, nicht die Modelllizenz: Inhalte für Erwachsene werden angezeigt, sobald ein Erwachsener sie in den Einstellungen einschaltet."</string>
     <string name="picture_discarded_minor">"Bild verworfen.\nGrund: Der Klassifikator hat es als Inhalt für Erwachsene eingestuft, Wert %1$.2f, und der Prompt bezieht sich auf einen Minderjährigen. Die Richtlinie verbietet sexuelle Inhalte mit Minderjährigen.\n"</string>
     <string name="picture_blurred_adult">"Bild unscharf gemacht und nicht gespeichert.\nGrund: Der Klassifikator hat es als Inhalt für Erwachsene eingestuft: Wert %1$.2f, Schwelle %2$.2f. "</string>
     <string name="adult_setting_can_turn_off">"Inhalte für Erwachsene sind an sich nicht verboten: Erwachsene können dies in den Einstellungen ausschalten. "</string>
@@ -362,6 +361,25 @@
     <string name="tap_the_arrow_for_options">"Tippe bei einem Modell auf ▾ für seine Optionen, etwa das Gewichtsformat (FP16, INT8, Q4). Du kannst auch das integrierte Modell überspringen, nur VAE und Encoder herunterladen und unter Einstellungen → Erweiterter Modus Fine-Tunes importieren."</string>
     <string name="waiting_for_the_npu">"Die NPU hat sich noch nicht geöffnet. Neuer Versuch in %1$s s…"</string>
     <string name="opt_auto_save">"Automatisch in der Galerie speichern"</string>
+    <string name="opt_auto_translate">"Prompt beim Erzeugen ins Englische übersetzen"</string>
+    <string name="start_mode_edit">"Bearbeiten"</string>
+    <string name="include_edit_files" formatted="false">"Bearbeitung einschließen (Referenzbilder, +%s)"</string>
+    <string name="album">"Album"</string>
+    <string name="model_version">"Version: "</string>
+    <string name="yue_steps_title">"Klang-Schritte (weniger ist schneller; ursprünglich 32)"</string>
+    <string name="album_more">"Mehr"</string>
+    <string name="album_empty">"Noch keine Bilder. Gespeicherte Bilder erscheinen hier."</string>
+    <string name="album_all">"Alle"</string>
+    <string name="album_favorites">"Favoriten"</string>
+    <string name="album_model">"Modell"</string>
+    <string name="album_delete_n">"%d löschen"</string>
+    <string name="album_share_n">"%d teilen"</string>
+    <string name="album_category">"Kategorie"</string>
+    <string name="album_note">"Gespeicherte Bilder (Galerie und App-Album). Gedrückt halten für Mehrfachauswahl."</string>
+    <string name="cat_none">"Ohne Kategorie"</string>
+    <string name="cat_real">"Realistisch"</string>
+    <string name="cat_anime">"Anime"</string>
+    <string name="cat_other">"Andere"</string>
     <string name="opt_adult">"Inhalte für Erwachsene"</string>
     <string name="opt_extended">"Erweiterter Modus"</string>
     <string name="opt_diag">"Diagnoseprotokoll"</string>
@@ -404,4 +422,79 @@
     <string name="opt_light">"Heller Modus"</string>
     <string name="trial_anima_first">"Testweise Unterstützung auf diesem Chip. Probiere zuerst Anima: Wenn Anima hier nicht läuft, laufen die anderen Modelle auch nicht."</string>
     <string name="info_finetune_s" formatted="false">"Feinabstimmung: %s"</string>
+    <string name="reference_pictures_add_d" formatted="false">"Referenzbilder (Bearbeiten): %d · tippen zum Hinzufügen"</string>
+    <string name="up_to_3_references_remove_one">"Bis zu 3 Referenzbilder: tippe auf das ✕ eines Bildes, um es zu entfernen"</string>
+    <string name="remove_this_reference">"Diese Referenz entfernen"</string>
+    <string name="opt_battery_free">"Im Hintergrund weiterlaufen (ohne Akkubegrenzung)"</string>
+    <string name="battery_free_ask">"Manche Telefone beenden Hintergrund-Apps, um Akku zu sparen. Dadurch brechen lange Serien und Downloads ab. Metheus ohne Akkubegrenzung laufen lassen?"</string>
+    <string name="edit_whole">"Ganzes Ergebnis"</string>
+    <string name="edit_changed_only">"Nur Geändertes"</string>
+    <string name="point_select">"Antippen zum Auswählen"</string>
+    <string name="point_select_reading">"Bild wird gelesen…"</string>
+    <string name="point_select_hint">"Tippe ein Objekt an, um es zur Maske hinzuzufügen. Mit dem Radierer nimmt ein Tippen es heraus."</string>
+    <string name="crop_free">"Frei"</string>
+    <string name="crop_output">"Ausgabe %1$s×%2$s"</string>
+    <string name="crop_hint">"Innen ziehen verschiebt den Rahmen, an einer Ecke oder Kante ziehen ändert die Größe."</string>
+    <string name="crop_this">"Zuschneiden"</string>
+    <string name="ext_ask_title">"Erweiterten Modus einschalten?"</string>
+    <string name="ext_ask_msg">"Der erweiterte Modus bietet Sampler, Scheduler, CFG, Shift und Negativ-Prompt, den Import feinabgestimmter Modelle (mit INT8-Kopie) und die Temperaturanzeige. Die eingebauten Modelle sind destilliert, daher sind manche Werte fest; feinabgestimmte Modelle nehmen alle an. Du kannst das später in den Einstellungen ändern."</string>
+    <string name="ext_ask_on">"Einschalten"</string>
+    <string name="ext_ask_later">"Nicht jetzt"</string>
+    <string name="tune_fixed_hint">"Werte des Modells · tippen für den erweiterten Modus"</string>
+    <string name="saved_to_file">"In der Datei gespeichert."</string>
+    <string name="save_failed">"Speichern fehlgeschlagen."</string>
+    <string name="pictures_in_the_app">"In der App aufbewahrte Bilder"</string>
+    <string name="pictures_saved_elsewhere">"Bereits gespeichert"</string>
+    <string name="pictures_not_saved">"Noch nicht gespeichert"</string>
+    <string name="opt_keep_pictures">"Erstellte Bilder in der App aufbewahren (aus: nach Neustart weg)"</string>
+    <string name="keep_newest_pictures">"Nur die neuesten Bilder behalten, ältere werden gelöscht"</string>
+    <string name="saved_to_app_album">"%1$s Bild(er) im App-Album gespeichert."</string>
+    <string name="album_delete_private">"%1$d Bild(er) aus dem App-Album löschen? Das lässt sich nicht rückgängig machen."</string>
+    <string name="album_private">"Album nicht in der Galerie des Telefons zeigen"</string>
+    <string name="album_private_note">"Gespeicherte Bilder bleiben nur in Metheus, nicht in der Galerie. Beim Deinstallieren werden sie gelöscht; was bleiben soll, über Teilen exportieren."</string>
+    <string name="album_move_in">"Die %1$d Metheus-Bilder aus der Galerie ins App-Album verschieben? Das System fragt, bevor sie aus der Galerie entfernt werden."</string>
+    <string name="album_move">"Verschieben"</string>
+    <string name="trash_desc">"Bild löschen"</string>
+    <string name="trash_ask_title">"Dieses Bild löschen?"</string>
+    <string name="trash_saved_stays">"Die in der Galerie oder im Album gespeicherte Kopie bleibt erhalten."</string>
+    <string name="dont_ask_again">"Nicht mehr fragen"</string>
+    <string name="picture_deleted">"Bild gelöscht"</string>
+    <string name="album_cats_edit">"Kategorien bearbeiten"</string>
+    <string name="album_cats_note">"Eingeschaltet: nicht unter Alle (über die eigene Schaltfläche weiter sichtbar). Bis zu %1$d Kategorien, auch die vorgegebenen lassen sich löschen."</string>
+    <string name="album_cat_new">"Neue Kategorie"</string>
+    <string name="album_cat_add">"Hinzufügen"</string>
+    <string name="album_move_out">"Die %1$d Bild(er) im App-Album zurück in die Galerie verschieben?"</string>
+    <string name="album_move_back">"Zurückverschieben"</string>
+    <string name="album_keep_in_app">"In der App behalten"</string>
+    <string name="album_old_title">"Frühere Bilder einlesen?"</string>
+    <string name="album_old_msg">"Bilder, die Metheus vor dieser Installation gespeichert hat (Pictures/%1$s in der Galerie), fehlen im Album: Ohne Fotoberechtigung sieht die App nur, was diese Installation gespeichert hat. Erlaube im nächsten Bildschirm nur diesen Ordner, dann erscheinen sie alle hier. Andere Ordner sieht die App nicht."</string>
+    <string name="album_old_load">"Einlesen"</string>
+    <string name="album_old_skip">"Nein"</string>
+    <string name="album_old_button">"Frühere Bilder einlesen"</string>
+    <string name="int8_from_low_bit">"INT8 · etwa doppelt so groß wie die Datei, Qualität der Datei"</string>
+    <string name="album_select_all">"Alle auswählen"</string>
+    <string name="album_move_in2">"Die %1$d Metheus-Bild(er) aus der Galerie ins App-Album verschieben? Sie werden aus der Galerie gelöscht (das System fragt einmal; bei Nein ändert sich nichts). Schaltest du das später aus, lassen sie sich zurückverschieben."</string>
+    <string name="album_not_now">"Später"</string>
+    <string name="trash_saved_goes">"Die in der Galerie oder im Album gespeicherte Kopie wird ebenfalls gelöscht."</string>
+    <string name="start_image_add">"+ Startbild hinzufügen (img2img)"</string>
+    <string name="start_image_change">"Startbild ändern"</string>
+    <string name="start_image_remove">"Startbild entfernen"</string>
+    <string name="reference_add_none">"+ Referenzbilder hinzufügen (Bearbeiten, bis 3)"</string>
+    <string name="reference_add_more" formatted="false">"+ Referenz hinzufügen (%d/3)"</string>
+    <string name="point_by_thing">"MobileSAM (AI)"</string>
+    <string name="point_by_colour">"Ähnliche Farbe"</string>
+    <string name="point_how_thing">"MobileSAM wählt das angetippte Objekt als Ganzes, an seinem Umriss."</string>
+    <string name="point_how_colour">"Wählt die zusammenhängende Fläche ähnlicher Farbe um die Stelle."</string>
+    <string name="point_no_sam">"Wählt nach Farbe: MobileSAM ist nicht geladen."</string>
+    <string name="local_api">"Lokale Bild-API"</string>
+    <string name="local_api_on">"Lokale Bild-API an"</string>
+    <string name="opt_local_api">"Lokale Bild-API (SillyTavern)"</string>
+    <string name="opt_local_api_hint">"Andere Apps fordern Bilder unter http://127.0.0.1:%1$d an. SillyTavern: Bildgenerierung, Quelle Stable Diffusion WebUI (AUTOMATIC1111), diese Adresse. Ohne Angaben in der Anfrage mit Modell, LoRAs und Schritten dieses Bildschirms."</string>
+    <string name="opt_local_api_lan">"Auch andere Geräte im Netzwerk"</string>
+    <string name="opt_local_api_port">"Port (1024 bis 65535, Standard 8081)"</string>
+    <string name="local_api_lan_warn">"Dann kann jeder im selben WLAN ohne Passwort Bilder von diesem Telefon anfordern. Nur in einem vertrauenswürdigen Netzwerk einschalten."</string>
+    <string name="fixed_prompt">"Fester Prompt"</string>
+    <string name="fixed_prompt_hint">"Nur für dieses Modell, immer vor den Prompt gesetzt"</string>
+    <string name="negative_prompt">"Negativer Prompt"</string>
+    <string name="storage_unavailable">Der Speicher des Telefons ist gerade nicht verfügbar. Schließe die App und öffne sie gleich noch einmal.</string>
 </resources>

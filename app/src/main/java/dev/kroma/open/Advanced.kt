@@ -17,22 +17,27 @@ object Advanced {
     /** What the badge says. One place, so the name can change without touching anything else. */
     const val BADGE = "EX"
 
-    val SAMPLERS = listOf("er_sde", "euler")
+    val SAMPLERS = listOf("er_sde", "euler", "euler_ancestral", "dpmpp_2m", "dpmpp_2m_sde", "res_multistep", "uni_pc")
     /** the line under a sampler's name in the list */
     fun samplerHint(n: String) = when (n) {
         "er_sde" -> tr(if (kind == "anima") R.string.smp_er_sde else R.string.smp_stochastic);   // "the default for Anima" under Anima only
         "euler" -> tr(R.string.smp_euler); "euler_ancestral" -> tr(R.string.smp_euler_a)
         "dpmpp_2m" -> tr(R.string.smp_dpmpp_2m); "dpmpp_2m_sde" -> tr(R.string.smp_dpmpp_2m_sde)
         "res_multistep" -> tr(R.string.smp_res_multistep); "uni_pc" -> tr(R.string.smp_uni_pc); else -> "" }
-    fun samplers() = SAMPLERS
+    /** MOSS-Image: HaDeS-MOSS-Turbo (DeVilDoNia, Apache-2.0, LoRAs on the SFT: "turbo8" 8-step v0.7, "turbo4" 4-step v0.6; euler, simple,
+     *  shift 5, CFG 1 fixed) first; then the shared flow samplers for the model as it was released (SFT, or a fine-tune of it: CFG 3, shift 5, 30-50 steps) */
+    val SAMPLERS_MOSS = listOf("turbo8", "turbo4") + SAMPLERS
+    fun samplers() = if (kind == "moss") SAMPLERS_MOSS else SAMPLERS
     val SCHEDULERS = Sched.NAMES
-    fun schedulers() = SCHEDULERS
-    /** a schedule's name on screen */
-    fun schedLabel(n: String) = n
-    /** the model the sampling settings below are for: "anima" or "klein" (each keeps its own) */
+    /** Krea 2: its own schedule (the turbo's fixed sigmas, "krea") first, then the shared ones */
+    val SCHEDULERS_KREA = listOf("krea") + Sched.NAMES
+    fun schedulers() = if (kind == "krea") SCHEDULERS_KREA else SCHEDULERS
+    /** a schedule's name on screen: "krea" is Krea 2 Turbo's own fixed schedule (the one it was distilled on) */
+    fun schedLabel(n: String) = if (n == "krea") tr(R.string.krea_turbo) else n
+    /** the model the sampling settings below are for: "anima", "krea", "moss", "klein", "klein9" or "sdxl" (each keeps its own) */
     @Volatile var kind = "anima"
     /** the settings kind a model on screen uses: its own id, Anima's plain one for the rest */
-    fun kindOf(model: String) = if (model == "klein") model else "anima"
+    fun kindOf(model: String) = if (model in setOf("krea", "moss", "klein", "klein9", "sdxl")) model else "anima"
 
     private lateinit var p: SharedPreferences
     fun init(c: Context) { p = c.getSharedPreferences("kroma_advanced", Context.MODE_PRIVATE) }
@@ -45,16 +50,27 @@ object Advanced {
     val BASE = Defaults("er_sde", "simple", 3f, 4f, 28)
     /** a fine-tune's defaults.txt, read by the activity (it knows where the models are); null when it has none */
     var defaultsOf: (String) -> Defaults? = { null }
+    val KREA_TURBO = Defaults("euler", "krea", 3f, 1f, 8)
+    val KREA_BASE = Defaults("euler", "simple", 3f, 3.5f, 28)
+    val MOSS_TURBO = Defaults("turbo8", "simple", 5f, 1f, 8)
     /** FLUX.2 Klein: the built-in models are distilled (4 steps, one pass); a base (not distilled) fine-tune wants CFG and more steps */
     val KLEIN_TURBO = Defaults("euler", "simple", 3f, 1f, 4)
     val KLEIN_BASE = Defaults("euler", "simple", 3f, 4f, 25)
+    /** Z-Image Turbo as ZImageGen runs it: its own Euler loop, shift 3, 8 steps, no CFG (nothing here is read for it) */
+    val ZIMAGE_TURBO = Defaults("euler", "simple", 3f, 1f, 8)
+    /** SDXL 1.0 as SdxlGen runs it: its own Euler loop, cfg 7, at least 20 steps (only the negative prompt and cfg are read from here) */
+    val SDXL_DEFAULT = Defaults("euler", "simple", 3f, 7f, 20)
     fun defaults(): Defaults {
-        if (kind == "klein") { val m = custom(kind); return if (m.isEmpty()) KLEIN_TURBO else defaultsOf(m) ?: if (m.contains("base", true)) KLEIN_BASE else KLEIN_TURBO }
+        if (kind == "krea") { val m = custom("krea"); return if (m.isEmpty()) KREA_TURBO else defaultsOf(m) ?: if (m.contains("turbo", true)) KREA_TURBO else KREA_BASE }
+        if (kind == "klein" || kind == "klein9") { val m = custom(kind); return if (m.isEmpty()) KLEIN_TURBO else defaultsOf(m) ?: if (m.contains("base", true)) KLEIN_BASE else KLEIN_TURBO }
+        if (kind == "sdxl") return SDXL_DEFAULT
+        // MOSS-Image: the turbo for the built-in model and a fine-tune alike (its LoRA goes on top of either); Raw sampling when asked
+        if (kind == "moss") { val m = custom("moss"); return if (m.isEmpty()) MOSS_TURBO else defaultsOf(m) ?: MOSS_TURBO }
         val m = custom("anima"); if (m.isEmpty()) return TURBO
         return defaultsOf(m) ?: if (m.contains("turbo", true)) TURBO else BASE
     }
     /** the settings below are kept per Anima that draws: the built-in one under the plain keys (as before), a fine-tune's beside them */
-    private fun key(n: String) = if (kind == "klein") custom(kind).let { if (it.isEmpty()) "$kind.$n" else "$kind.$n@$it" }
+    private fun key(n: String) = if (kind == "krea" || kind == "moss" || kind == "klein" || kind == "klein9" || kind == "sdxl") custom(kind).let { if (it.isEmpty()) "$kind.$n" else "$kind.$n@$it" }
                                  else custom("anima").let { if (it.isEmpty()) n else "$n@$it" }
     var sampler: String get() = p.getString(key("sampler"), null)?.takeIf { it in samplers() } ?: defaults().sampler; set(v) { p.edit().putString(key("sampler"), v).apply() }
     var scheduler: String get() = p.getString(key("scheduler"), null)?.takeIf { it in schedulers() } ?: defaults().scheduler; set(v) { p.edit().putString(key("scheduler"), v).apply() }
@@ -69,8 +85,10 @@ object Advanced {
     var loraMode: String get() = p.getString("lora_mode", "run") ?: "run"; set(v) { p.edit().putString("lora_mode", v).apply() }
     /** what a fine-tune is converted to: "f16" (as the model was made), "q8" (half the size), "i8" (INT8 W8A8: half the size and
      *  faster on the NPU) or "q4" (a quarter, lower quality) */
-    var convertFormat: String get() = p.getString("convert_format", "f16") ?: "f16"; set(v) { p.edit().putString("convert_format", v).apply() }
-    /** the fine-tune (Custom) that draws for a model ("anima" / "klein"), "" for the bundle's own */
+    var convertFormat: String
+        get() = p.getString("convert_format", if (Chip.detect()?.noFp16 == true) "i8" else "f16") ?: if (Chip.detect()?.noFp16 == true) "i8" else "f16"
+        set(v) { p.edit().putString("convert_format", v).apply() }
+    /** the fine-tune (Custom) that draws for a model ("anima" / "krea"), "" for the bundle's own */
     fun custom(kind: String) = p.getString("custom_$kind", "") ?: ""
     fun setCustom(kind: String, name: String) { p.edit().putString("custom_$kind", name).apply() }
     /** Show the NPU and battery temperatures beside the progress line (off unless asked: a busy NPU reads 90°C, which alarms). */
@@ -88,7 +106,7 @@ object Advanced {
         override fun toString() = "sampler $sampler, scheduler $scheduler, shift $shift, cfg $cfg${if (usesCfg) " (negative ${negative.length} chars)" else ""}"
     }
     val DEFAULT = Tuning("er_sde", "simple", 3.0, 1.0, "")
-    /** the settings for model [k] ("anima" / "klein") */
+    /** the settings for model [k] ("anima" / "krea" / "moss") */
     fun tuning(k: String): Tuning { val was = kind; kind = k; try { return tuning() } finally { kind = was } }
     /** off: the model's own settings (a fine-tune only draws in the mode, so that is the built-in turbo one) */
     fun tuning() = if (!on) defaults().let { Tuning(it.sampler, it.scheduler, it.shift.toDouble(), it.cfg.toDouble(), "") } else Tuning(sampler, scheduler, shift.toDouble(), cfg.toDouble(), negative)

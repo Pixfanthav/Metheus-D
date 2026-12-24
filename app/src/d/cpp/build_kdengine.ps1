@@ -1,4 +1,4 @@
-# Builds Metheus-D's native engine (libkdengine.so) with the NDK
+# Clean-room build script for Kroma-D native engine (libkdengine.so, SDK 0%)
 param(
     [string]$Ndk = "C:\Android\sdk\ndk\28.2.13676358"
 )

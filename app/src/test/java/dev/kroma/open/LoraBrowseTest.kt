@@ -19,12 +19,12 @@ class LoraBrowseTest {
             assertTrue(it.url, it.url.startsWith("https://civitai.com/api/download/"))
             assertTrue(it.sizeMb <= LoraBrowse.MAX_MB); assertTrue(it.page.startsWith("https://civitai.com/models/"))
         }
-        assertEquals(emptyList<LoraBrowse.Hit>(), LoraBrowse.parse(json, "klein").first)
+        assertEquals(emptyList<LoraBrowse.Hit>(), LoraBrowse.parse(json, "krea").first)
     }
 
     @Test fun listAddress() {
-        assertEquals("https://civitai.com/api/v1/models?types=LORA&baseModels=Flux.2%20Klein%204B&sort=Most%20Downloaded&limit=20&nsfw=false",
-                     LoraBrowse.listUrl("klein", 0, " ", null))
+        assertEquals("https://civitai.com/api/v1/models?types=LORA&baseModels=Krea%202&sort=Most%20Downloaded&limit=20&nsfw=false",
+                     LoraBrowse.listUrl("krea", 0, " ", null))
         assertEquals("https://civitai.com/api/v1/models?types=LORA&baseModels=Anima&sort=Newest&limit=20&nsfw=false&query=line%20art&cursor=40",
                      LoraBrowse.listUrl("anima", 2, " line art ", "40"))
     }

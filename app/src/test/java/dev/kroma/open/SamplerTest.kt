@@ -4,7 +4,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
-/** [FlowSampler] against reference results: the same fake model, sigmas and noise, so the numbers must agree. */
+/** [FlowSampler] against ComfyUI's sampler functions: the same fake model, sigmas and noise, so the numbers must agree. */
 class SamplerTest {
     /** denoised = f(x, sigma); the same formula as the reference's */
     private fun fake(x: FloatArray, s: Double) = FloatArray(x.size) { (0.35 * x[it] + 0.2 * Math.sin(1.7 * x[it] + 3.0 * s) + 0.1).toFloat() }
@@ -21,7 +21,7 @@ class SamplerTest {
         }
     }
 
-    @Test fun sameAsReference() {
+    @Test fun sameAsComfyUI() {
         val wrong = ArrayList<String>()
         for (c in SamplerRef.cases) {
             val sig = appSigmas(c)
@@ -33,6 +33,11 @@ class SamplerTest {
             if (worst > TOLERANCE) wrong.add("${c.sampler} ${c.steps} steps from ${c.start}: off by $worst")
         }
         assertTrue(wrong.joinToString("\n"), wrong.isEmpty())
+    }
+
+    @Test fun uniPcTakesOneStepMoreAndDropsTheSigmaBeforeTheLast() {
+        val u = Sched.forSampler("uni_pc", 10, 3.0, "simple"); val s = Sched.sigmas(11, 3.0, "simple")
+        assertEquals(11, u.size); assertEquals(0.0, u.last(), 0.0); assertEquals(s[9], u[9], 0.0)
     }
 
     private companion object { const val TOLERANCE = 2e-4 }     // the app keeps x in 32-bit floats

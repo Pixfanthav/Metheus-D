@@ -143,62 +143,72 @@ JNIEXPORT jint JNICALL Java_dev_kroma_open_DEngine_nMossLinear(
     return 0;
 }
 
-/* ---------------- 3. FLUX.2 Klein 4B MDLA Engine (K-split=1|2 + L1-SA + L2_NORM + opt W8A16) ---------------- */
-static uint32_t kd_op_lin(MBuilder *b, uint32_t x0, uint32_t x1, uint32_t w0, uint32_t w1, uint32_t wsc,
+/* ---------------- 3. FLUX.2 Klein 4B MDLA Engine (K-split=1|2|4 + L1-SA + L2_NORM + opt W8A16) ---------------- */
+static int kd_klein_pick_ksplit(uint32_t l1_kb) {
+    /* 7168 KB (9300+..9500) & 4096 KB keep ksplit=2 (Wk=1536); <= 2048 KB uses ksplit=4 (Wk=768) to halve L1 pressure. */
+    if (l1_kb > 0 && l1_kb <= 2048) return 4;
+    return 2;
+}
+
+static uint32_t kd_op_lin(MBuilder *b, const uint32_t xp[4], const uint32_t wp[4], uint32_t wsc,
                           uint32_t M, uint32_t D, int ksplit, int w8a16, uint32_t act, uint32_t f0, uint32_t t1) {
     if (w8a16) {
-        uint32_t y = op_bmm2_w8a16_raw(b, x0, w0, M, D, f0, t1);
-        if (ksplit == 2) y = op_bin2(b, ANEURALNETWORKS_ADD, y, op_bmm2_w8a16_raw(b, x1, w1, M, D, f0, t1), M, D, act);
+        uint32_t y = op_bmm2_w8a16_raw(b, xp[0], wp[0], M, D, f0, t1);
+        for (int p = 1; p < ksplit; p++) {
+            y = op_bin2(b, ANEURALNETWORKS_ADD, y, op_bmm2_w8a16_raw(b, xp[p], wp[p], M, D, f0, t1), M, D, act);
+        }
         return op_bin2(b, ANEURALNETWORKS_MUL, y, wsc, M, D, act);
     }
-    uint32_t y0 = op_bmm2(b, x0, w0, M, D, f0, t1);
-    if (ksplit == 1) return y0;
-    uint32_t y1 = op_bmm2(b, x1, w1, M, D, f0, t1);
-    return op_bin2(b, ANEURALNETWORKS_ADD, y0, y1, M, D, act);
+    uint32_t y = op_bmm2(b, xp[0], wp[0], M, D, f0, t1);
+    for (int p = 1; p < ksplit; p++) {
+        uint32_t yp = op_bmm2(b, xp[p], wp[p], M, D, f0, t1);
+        y = op_bin2(b, ANEURALNETWORKS_ADD, y, yp, M, D, act);
+    }
+    return y;
 }
 
 static void kd_prep_in_lin(MBuilder *b, uint32_t x, uint32_t M, uint32_t D, int ksplit, int w8a16,
-                           uint32_t i1, uint32_t i2, uint32_t *x0, uint32_t *x1) {
-    if (ksplit == 2) {
-        uint32_t a0 = mb_f16_2d(b, M, D / 2);
-        uint32_t a1 = mb_f16_2d(b, M, D / 2);
-        uint32_t ii[3] = {x, i1, i2}, oo[2] = {a0, a1};
-        mb_op(b, ANEURALNETWORKS_SPLIT, 3, ii, 2, oo);
-        *x0 = w8a16 ? op_quant16(b, a0, M, D / 2) : a0;
-        *x1 = w8a16 ? op_quant16(b, a1, M, D / 2) : a1;
+                           uint32_t i1, uint32_t ks_c, uint32_t xp[4]) {
+    for (int p = 0; p < 4; p++) xp[p] = 0;
+    if (ksplit > 1) {
+        uint32_t wk = D / (uint32_t)ksplit;
+        uint32_t a[4];
+        for (int p = 0; p < ksplit; p++) a[p] = mb_f16_2d(b, M, wk);
+        uint32_t ii[3] = {x, i1, ks_c};
+        mb_op(b, ANEURALNETWORKS_SPLIT, 3, ii, (uint32_t)ksplit, a);
+        for (int p = 0; p < ksplit; p++) xp[p] = w8a16 ? op_quant16(b, a[p], M, wk) : a[p];
     } else {
-        *x0 = w8a16 ? op_quant16(b, x, M, D) : x;
-        *x1 = 0;
+        xp[0] = w8a16 ? op_quant16(b, x, M, D) : x;
     }
 }
 
 static uint32_t kd_build_swiglu3(
-    MBuilder *b, uint32_t h0, uint32_t h1,
-    const uint32_t wg[3][2], const uint32_t wu[3][2], const uint32_t wd[3][2],
+    MBuilder *b, const uint32_t hp[4],
+    const uint32_t wg[3][4], const uint32_t wu[3][4], const uint32_t wd[3][4],
     const uint32_t sg[3], const uint32_t su[3], const uint32_t sd[3],
-    uint32_t M, uint32_t D, int ksplit, int w8a16, uint32_t act, uint32_t f0, uint32_t t1, uint32_t i1, uint32_t i2
+    uint32_t M, uint32_t D, int ksplit, int w8a16, uint32_t act, uint32_t f0, uint32_t t1, uint32_t i1, uint32_t ks_c
 ) {
     uint32_t acc = 0;
     for (int c = 0; c < 3; c++) {
-        uint32_t g = kd_op_lin(b, h0, h1, wg[c][0], wg[c][1], sg[c], M, D, ksplit, w8a16, act, f0, t1);
-        uint32_t u = kd_op_lin(b, h0, h1, wu[c][0], wu[c][1], su[c], M, D, ksplit, w8a16, act, f0, t1);
+        uint32_t g = kd_op_lin(b, hp, wg[c], sg[c], M, D, ksplit, w8a16, act, f0, t1);
+        uint32_t u = kd_op_lin(b, hp, wu[c], su[c], M, D, ksplit, w8a16, act, f0, t1);
         uint32_t sgv = mb_f16_2d(b, M, D);
         { uint32_t ii[1] = {g}, oo[1] = {sgv}; mb_op(b, ANEURALNETWORKS_LOGISTIC, 1, ii, 1, oo); }
         uint32_t gu = op_bin2(b, ANEURALNETWORKS_MUL, op_bin2(b, ANEURALNETWORKS_MUL, g, sgv, M, D, act), u, M, D, act);
-        uint32_t gu0, gu1; kd_prep_in_lin(b, gu, M, D, ksplit, w8a16, i1, i2, &gu0, &gu1);
-        uint32_t oc = kd_op_lin(b, gu0, gu1, wd[c][0], wd[c][1], sd[c], M, D, ksplit, w8a16, act, f0, t1);
+        uint32_t gup[4]; kd_prep_in_lin(b, gu, M, D, ksplit, w8a16, i1, ks_c, gup);
+        uint32_t oc = kd_op_lin(b, gup, wd[c], sd[c], M, D, ksplit, w8a16, act, f0, t1);
         acc = (c == 0) ? oc : op_bin2(b, ANEURALNETWORKS_ADD, acc, oc, M, D, act);
     }
     return acc;
 }
 
 static int kd_klein_pick_nq_qk(uint32_t TQ, uint32_t TK, uint32_t l1_kb) {
-    const double l1_bytes = (double)(l1_kb > 0 ? l1_kb : 7168) * 1024.0 * 0.98;
+    const double l1_bytes = (double)(l1_kb > 0 ? l1_kb : 2048) * 1024.0 * 0.98;
     if ((double)TQ * (double)TK * 2.0 <= l1_bytes) return 1;
-    for (int nq = 2; nq <= 16; nq++) {
+    for (int nq = 2; nq <= 32; nq++) {
         if ((TQ % (uint32_t)nq) == 0 && (double)(TQ / (uint32_t)nq) * (double)TK * 2.0 <= l1_bytes) return nq;
     }
-    for (int nq = 4; nq <= 16; nq++) if ((TQ % (uint32_t)nq) == 0) return nq;
+    for (int nq = 4; nq <= 32; nq++) if ((TQ % (uint32_t)nq) == 0) return nq;
     return 1;
 }
 
@@ -225,7 +235,7 @@ static uint32_t kd_klein_attn_from_kv(
             oh[h] = op_bmm3(b, pr, vh[h], 1, TQ, DH, f0, f0);
         } else {
             uint32_t ql = TQ / (uint32_t)nq;
-            uint32_t qp[16], op[17];
+            uint32_t qp[32], op[33];
             for (int c = 0; c < nq; c++) qp[c] = mb_f16_3d(b, 1, ql, DH);
             { uint32_t ii[3] = {qh[h], i1, nq_c}; mb_op(b, ANEURALNETWORKS_SPLIT, 3, ii, (uint32_t)nq, qp); }
             for (int c = 0; c < nq; c++) {
@@ -267,12 +277,13 @@ static uint32_t kd_klein_attn(
     return kd_klein_attn_from_kv(b, q, kh, vh, mask_id, H, L, L, DH, nq, act, f0, t1, beta1, ax_neg1, perm_102, sh_2d, i0, i1);
 }
 
-/* Build Klein Single Block (parallel SA + SwiGLU, ksplit=1|2, optional w8a16) */
-static int build_klein_single_model(NeuronAPI *api, uint32_t L, uint32_t D, uint32_t l1_kb, int ksplit, int w8a16, NeuronModel **out_mdl) {
-    const uint32_t DH = 128, H = D / DH, Wk = (ksplit == 2) ? (D / 2) : D;
+/* Build Klein Single Block (parallel SA + SwiGLU, ksplit=1|2|4, optional w8a16) */
+static int build_klein_single_model(NeuronAPI *api, uint32_t L, uint32_t D, uint32_t l1_kb, int ksplit, int w8a16,
+                                    NeuronModel **out_mdl, int *out_n_ops, int32_t **out_op_codes) {
+    const uint32_t DH = 128, H = D / DH, Wk = D / (uint32_t)ksplit;
     const int nq = kd_klein_pick_nq_qk(L, L, l1_kb);
     MBuilder b; mb_init(&b, api);
-    uint32_t ins[64]; int ni = 0;
+    uint32_t ins[96]; int ni = 0;
     uint32_t t_x    = mb_f16_2d(&b, L, D);      ins[ni++] = t_x;
     uint32_t t_cos  = mb_f16_3d(&b, 1, L, 64);  ins[ni++] = t_cos;
     uint32_t t_sin  = mb_f16_3d(&b, 1, L, 64);  ins[ni++] = t_sin;
@@ -282,8 +293,8 @@ static int build_klein_single_model(NeuronAPI *api, uint32_t L, uint32_t D, uint
     uint32_t t_gt   = mb_f16_2d(&b, 1, D);      ins[ni++] = t_gt;
     uint32_t t_qn   = mb_f16_3d(&b, 1, 1, DH);  ins[ni++] = t_qn;
     uint32_t t_kn   = mb_f16_3d(&b, 1, 1, DH);  ins[ni++] = t_kn;
-    uint32_t tw_q[2] = {0}, tw_k[2] = {0}, tw_v[2] = {0}, tw_o[2] = {0};
-    uint32_t tw_g[3][2] = {{0}}, tw_u[3][2] = {{0}}, tw_d[3][2] = {{0}};
+    uint32_t tw_q[4] = {0}, tw_k[4] = {0}, tw_v[4] = {0}, tw_o[4] = {0};
+    uint32_t tw_g[3][4] = {{0}}, tw_u[3][4] = {{0}}, tw_d[3][4] = {{0}};
     uint32_t ts_w[13] = {0};
     for (int p = 0; p < ksplit; p++) { tw_q[p] = w8a16 ? mb_q8_2d(&b, D, Wk, 1.0f / 127.0f) : mb_f16_2d(&b, D, Wk); ins[ni++] = tw_q[p]; }
     for (int p = 0; p < ksplit; p++) { tw_k[p] = w8a16 ? mb_q8_2d(&b, D, Wk, 1.0f / 127.0f) : mb_f16_2d(&b, D, Wk); ins[ni++] = tw_k[p]; }
@@ -300,6 +311,7 @@ static int build_klein_single_model(NeuronAPI *api, uint32_t L, uint32_t D, uint
     uint32_t act = mb_i32(&b, ANEURALNETWORKS_FUSED_NONE), f0 = mb_bool(&b, 0), t1 = mb_bool(&b, 1);
     uint32_t beta1 = mb_f16_scalar(&b, 1.0f), ax_neg1 = mb_i32(&b, -1);
     uint32_t i0 = mb_i32(&b, 0), i1 = mb_i32(&b, 1), i2 = mb_i32(&b, 2);
+    uint32_t ks_c = (ksplit == 2) ? i2 : (ksplit > 1 ? mb_i32(&b, ksplit) : 0);
     int32_t ax1v[1] = {1}, p102v[3] = {1, 0, 2};
     int32_t slhd[3] = {(int32_t)L, (int32_t)H, (int32_t)DH}, sld[2] = {(int32_t)L, (int32_t)D};
     uint32_t ax1 = mb_i32_1d(&b, ax1v, 1), p102 = mb_i32_1d(&b, p102v, 3);
@@ -308,10 +320,10 @@ static int build_klein_single_model(NeuronAPI *api, uint32_t L, uint32_t D, uint
     uint32_t c_rmss  = mb_const_f16_s(&b, 0.0625f, 3);
 
     uint32_t h = build_ln_mod(&b, t_x, t_sh, t_sc, t_lns, L, D, act, ax1, i1, ax_neg1, c_sqrtd);
-    uint32_t h0, h1; kd_prep_in_lin(&b, h, L, D, ksplit, w8a16, i1, i2, &h0, &h1);
-    uint32_t q2 = kd_op_lin(&b, h0, h1, tw_q[0], tw_q[1], ts_w[0], L, D, ksplit, w8a16, act, f0, t1);
-    uint32_t k2 = kd_op_lin(&b, h0, h1, tw_k[0], tw_k[1], ts_w[1], L, D, ksplit, w8a16, act, f0, t1);
-    uint32_t v2 = kd_op_lin(&b, h0, h1, tw_v[0], tw_v[1], ts_w[2], L, D, ksplit, w8a16, act, f0, t1);
+    uint32_t hp[4]; kd_prep_in_lin(&b, h, L, D, ksplit, w8a16, i1, ks_c, hp);
+    uint32_t q2 = kd_op_lin(&b, hp, tw_q, ts_w[0], L, D, ksplit, w8a16, act, f0, t1);
+    uint32_t k2 = kd_op_lin(&b, hp, tw_k, ts_w[1], L, D, ksplit, w8a16, act, f0, t1);
+    uint32_t v2 = kd_op_lin(&b, hp, tw_v, ts_w[2], L, D, ksplit, w8a16, act, f0, t1);
     uint32_t qr = mb_f16_3d(&b, L, H, DH), kr = mb_f16_3d(&b, L, H, DH), vr = mb_f16_3d(&b, L, H, DH);
     { uint32_t ii[2] = {q2, sh_lhd}, oo[1] = {qr}; mb_op(&b, ANEURALNETWORKS_RESHAPE, 2, ii, 1, oo); }
     { uint32_t ii[2] = {k2, sh_lhd}, oo[1] = {kr}; mb_op(&b, ANEURALNETWORKS_RESHAPE, 2, ii, 1, oo); }
@@ -323,23 +335,27 @@ static int build_klein_single_model(NeuronAPI *api, uint32_t L, uint32_t D, uint
     qh = build_rope3(&b, build_rms3(&b, qh, t_qn, H, L, DH, act, ax_neg1, c_rmss), t_cos, t_sin, H, L, act, i2);
     kh = build_rope3(&b, build_rms3(&b, kh, t_kn, H, L, DH, act, ax_neg1, c_rmss), t_cos, t_sin, H, L, act, i2);
     uint32_t ao = kd_klein_attn(&b, qh, kh, vh, t_mask, H, L, DH, nq, act, f0, t1, beta1, ax_neg1, p102, sh_ld, i0, i1);
-    uint32_t ao0, ao1; kd_prep_in_lin(&b, ao, L, D, ksplit, w8a16, i1, i2, &ao0, &ao1);
-    uint32_t ap = kd_op_lin(&b, ao0, ao1, tw_o[0], tw_o[1], ts_w[3], L, D, ksplit, w8a16, act, f0, t1);
-    uint32_t mp = kd_build_swiglu3(&b, h0, h1, tw_g, tw_u, tw_d, &ts_w[4], &ts_w[7], &ts_w[10], L, D, ksplit, w8a16, act, f0, t1, i1, i2);
+    uint32_t aop[4]; kd_prep_in_lin(&b, ao, L, D, ksplit, w8a16, i1, ks_c, aop);
+    uint32_t ap = kd_op_lin(&b, aop, tw_o, ts_w[3], L, D, ksplit, w8a16, act, f0, t1);
+    uint32_t mp = kd_build_swiglu3(&b, hp, tw_g, tw_u, tw_d, &ts_w[4], &ts_w[7], &ts_w[10], L, D, ksplit, w8a16, act, f0, t1, i1, ks_c);
     uint32_t sum = op_bin2(&b, ANEURALNETWORKS_ADD, ap, mp, L, D, act);
     uint32_t xo = op_bin2(&b, ANEURALNETWORKS_ADD, t_x, op_bin2(&b, ANEURALNETWORKS_MUL, sum, t_gt, L, D, act), L, D, act);
 
     uint32_t mo[1] = {xo};
     api->Model_identifyInputsAndOutputs(b.mdl, (uint32_t)ni, ins, 1, mo);
     int r = b.err ? b.err : api->Model_finish(b.mdl);
-    if (r) { api->Model_free(b.mdl); return r; }
+    if (r) { api->Model_free(b.mdl); mb_free_meta(&b); return r; }
     *out_mdl = b.mdl;
+    if (out_n_ops) *out_n_ops = b.n_ops;
+    if (out_op_codes) { *out_op_codes = b.op_codes; b.op_codes = NULL; }
+    mb_free_meta(&b);
     return 0;
 }
 
 /* Build Klein Double Block Stage 1 (single stream QKV + RMSNorm + RoPE; zero SLICE, zero asymmetric CONCAT) */
-static int build_klein_d1_model(NeuronAPI *api, uint32_t M, uint32_t D, int ksplit, int w8a16, NeuronModel **out_mdl) {
-    const uint32_t DH = 128, H = D / DH, Wk = (ksplit == 2) ? (D / 2) : D;
+static int build_klein_d1_model(NeuronAPI *api, uint32_t M, uint32_t D, int ksplit, int w8a16,
+                                NeuronModel **out_mdl, int *out_n_ops, int32_t **out_op_codes) {
+    const uint32_t DH = 128, H = D / DH, Wk = D / (uint32_t)ksplit;
     MBuilder b; mb_init(&b, api);
     uint32_t ins[32]; int ni = 0;
     uint32_t t_x   = mb_f16_2d(&b, M, D);      ins[ni++] = t_x;
@@ -349,7 +365,7 @@ static int build_klein_d1_model(NeuronAPI *api, uint32_t M, uint32_t D, int kspl
     uint32_t t_sh  = mb_f16_2d(&b, 1, D);      ins[ni++] = t_sh;
     uint32_t t_qn  = mb_f16_3d(&b, 1, 1, DH);  ins[ni++] = t_qn;
     uint32_t t_kn  = mb_f16_3d(&b, 1, 1, DH);  ins[ni++] = t_kn;
-    uint32_t tw_q[2] = {0}, tw_k[2] = {0}, tw_v[2] = {0}, ts_w[3] = {0};
+    uint32_t tw_q[4] = {0}, tw_k[4] = {0}, tw_v[4] = {0}, ts_w[3] = {0};
     for (int p = 0; p < ksplit; p++) { tw_q[p] = w8a16 ? mb_q8_2d(&b, D, Wk, 1.0f / 127.0f) : mb_f16_2d(&b, D, Wk); ins[ni++] = tw_q[p]; }
     for (int p = 0; p < ksplit; p++) { tw_k[p] = w8a16 ? mb_q8_2d(&b, D, Wk, 1.0f / 127.0f) : mb_f16_2d(&b, D, Wk); ins[ni++] = tw_k[p]; }
     for (int p = 0; p < ksplit; p++) { tw_v[p] = w8a16 ? mb_q8_2d(&b, D, Wk, 1.0f / 127.0f) : mb_f16_2d(&b, D, Wk); ins[ni++] = tw_v[p]; }
@@ -361,16 +377,17 @@ static int build_klein_d1_model(NeuronAPI *api, uint32_t M, uint32_t D, int kspl
     uint32_t act = mb_i32(&b, ANEURALNETWORKS_FUSED_NONE), f0 = mb_bool(&b, 0), t1 = mb_bool(&b, 1);
     uint32_t ax_neg1 = mb_i32(&b, -1);
     uint32_t i1 = mb_i32(&b, 1), i2 = mb_i32(&b, 2);
+    uint32_t ks_c = (ksplit == 2) ? i2 : (ksplit > 1 ? mb_i32(&b, ksplit) : 0);
     int32_t ax1v[1] = {1}, p102v[3] = {1, 0, 2}, smhd[3] = {(int32_t)M, (int32_t)H, (int32_t)DH};
     uint32_t ax1 = mb_i32_1d(&b, ax1v, 1), p102 = mb_i32_1d(&b, p102v, 3), sh_mhd = mb_i32_1d(&b, smhd, 3);
     uint32_t c_sqrtd = mb_const_f16_s(&b, sqrtf((float)D), 2);
     uint32_t c_rmss  = mb_const_f16_s(&b, 0.0625f, 3);
 
     uint32_t h = build_ln_mod(&b, t_x, t_sh, t_sc, t_lns, M, D, act, ax1, i1, ax_neg1, c_sqrtd);
-    uint32_t h0, h1; kd_prep_in_lin(&b, h, M, D, ksplit, w8a16, i1, i2, &h0, &h1);
-    uint32_t q2 = kd_op_lin(&b, h0, h1, tw_q[0], tw_q[1], ts_w[0], M, D, ksplit, w8a16, act, f0, t1);
-    uint32_t k2 = kd_op_lin(&b, h0, h1, tw_k[0], tw_k[1], ts_w[1], M, D, ksplit, w8a16, act, f0, t1);
-    uint32_t v2 = kd_op_lin(&b, h0, h1, tw_v[0], tw_v[1], ts_w[2], M, D, ksplit, w8a16, act, f0, t1);
+    uint32_t hp[4]; kd_prep_in_lin(&b, h, M, D, ksplit, w8a16, i1, ks_c, hp);
+    uint32_t q2 = kd_op_lin(&b, hp, tw_q, ts_w[0], M, D, ksplit, w8a16, act, f0, t1);
+    uint32_t k2 = kd_op_lin(&b, hp, tw_k, ts_w[1], M, D, ksplit, w8a16, act, f0, t1);
+    uint32_t v2 = kd_op_lin(&b, hp, tw_v, ts_w[2], M, D, ksplit, w8a16, act, f0, t1);
     uint32_t qr = mb_f16_3d(&b, M, H, DH), kr = mb_f16_3d(&b, M, H, DH), vr = mb_f16_3d(&b, M, H, DH);
     { uint32_t ii[2] = {q2, sh_mhd}, oo[1] = {qr}; mb_op(&b, ANEURALNETWORKS_RESHAPE, 2, ii, 1, oo); }
     { uint32_t ii[2] = {k2, sh_mhd}, oo[1] = {kr}; mb_op(&b, ANEURALNETWORKS_RESHAPE, 2, ii, 1, oo); }
@@ -385,14 +402,18 @@ static int build_klein_d1_model(NeuronAPI *api, uint32_t M, uint32_t D, int kspl
     uint32_t mo[3] = {qh, kh, vh};
     api->Model_identifyInputsAndOutputs(b.mdl, (uint32_t)ni, ins, 3, mo);
     int r = b.err ? b.err : api->Model_finish(b.mdl);
-    if (r) { api->Model_free(b.mdl); return r; }
+    if (r) { api->Model_free(b.mdl); mb_free_meta(&b); return r; }
     *out_mdl = b.mdl;
+    if (out_n_ops) *out_n_ops = b.n_ops;
+    if (out_op_codes) { *out_op_codes = b.op_codes; b.op_codes = NULL; }
+    mb_free_meta(&b);
     return 0;
 }
 
 /* Build Klein Double Block Stage 2 (separate txt/img Joint-Attn + O-proj + SwiGLU; zero SLICE, zero asymmetric CONCAT) */
-static int build_klein_d2_model(NeuronAPI *api, uint32_t MT, uint32_t MI, uint32_t D, uint32_t l1_kb, int ksplit, int w8a16, NeuronModel **out_mdl) {
-    const uint32_t DH = 128, H = D / DH, L = MT + MI, Wk = (ksplit == 2) ? (D / 2) : D;
+static int build_klein_d2_model(NeuronAPI *api, uint32_t MT, uint32_t MI, uint32_t D, uint32_t l1_kb, int ksplit, int w8a16,
+                                NeuronModel **out_mdl, int *out_n_ops, int32_t **out_op_codes) {
+    const uint32_t DH = 128, H = D / DH, L = MT + MI, Wk = D / (uint32_t)ksplit;
     const int nq_t = kd_klein_pick_nq_qk(MT, L, l1_kb);
     const int nq_i = kd_klein_pick_nq_qk(MI, L, l1_kb);
     MBuilder b; mb_init(&b, api);
@@ -411,7 +432,7 @@ static int build_klein_d2_model(NeuronAPI *api, uint32_t MT, uint32_t MI, uint32
         t_sh1[s] = mb_f16_2d(&b, 1, D); ins[ni++] = t_sh1[s];
         t_gt1[s] = mb_f16_2d(&b, 1, D); ins[ni++] = t_gt1[s];
     }
-    uint32_t tw_o[2][2] = {{0}}, tw_g[2][3][2] = {{{0}}}, tw_u[2][3][2] = {{{0}}}, tw_d[2][3][2] = {{{0}}};
+    uint32_t tw_o[2][4] = {{0}}, tw_g[2][3][4] = {{{0}}}, tw_u[2][3][4] = {{{0}}}, tw_d[2][3][4] = {{{0}}};
     uint32_t ts_w[2][13] = {{0}};
     for (int s = 0; s < 2; s++) {
         for (int p = 0; p < ksplit; p++) { tw_o[s][p] = w8a16 ? mb_q8_2d(&b, D, Wk, 1.0f / 127.0f) : mb_f16_2d(&b, D, Wk); ins[ni++] = tw_o[s][p]; }
@@ -427,6 +448,7 @@ static int build_klein_d2_model(NeuronAPI *api, uint32_t MT, uint32_t MI, uint32
     uint32_t act = mb_i32(&b, ANEURALNETWORKS_FUSED_NONE), f0 = mb_bool(&b, 0), t1 = mb_bool(&b, 1);
     uint32_t beta1 = mb_f16_scalar(&b, 1.0f), ax_neg1 = mb_i32(&b, -1);
     uint32_t i0 = mb_i32(&b, 0), i1 = mb_i32(&b, 1), i2 = mb_i32(&b, 2), nh_c = mb_i32(&b, (int32_t)H);
+    uint32_t ks_c = (ksplit == 2) ? i2 : (ksplit > 1 ? mb_i32(&b, ksplit) : 0);
     int32_t ax1v[1] = {1}, p102v[3] = {1, 0, 2};
     int32_t smtd[2] = {(int32_t)MT, (int32_t)D}, smid[2] = {(int32_t)MI, (int32_t)D};
     uint32_t ax1 = mb_i32_1d(&b, ax1v, 1), p102 = mb_i32_1d(&b, p102v, 3);
@@ -447,22 +469,32 @@ static int build_klein_d2_model(NeuronAPI *api, uint32_t MT, uint32_t MI, uint32
 
     uint32_t xin[2] = {t_xt, t_xi}, Ms[2] = {MT, MI}, xout[2];
     for (int s = 0; s < 2; s++) {
-        uint32_t ao0, ao1; kd_prep_in_lin(&b, aos[s], Ms[s], D, ksplit, w8a16, i1, i2, &ao0, &ao1);
-        uint32_t ap = kd_op_lin(&b, ao0, ao1, tw_o[s][0], tw_o[s][1], ts_w[s][3], Ms[s], D, ksplit, w8a16, act, f0, t1);
+        uint32_t aop[4]; kd_prep_in_lin(&b, aos[s], Ms[s], D, ksplit, w8a16, i1, ks_c, aop);
+        uint32_t ap = kd_op_lin(&b, aop, tw_o[s], ts_w[s][3], Ms[s], D, ksplit, w8a16, act, f0, t1);
         uint32_t x1 = op_bin2(&b, ANEURALNETWORKS_ADD, xin[s], op_bin2(&b, ANEURALNETWORKS_MUL, ap, t_gt0[s], Ms[s], D, act), Ms[s], D, act);
         uint32_t h1 = build_ln_mod(&b, x1, t_sh1[s], t_sc1[s], t_lns, Ms[s], D, act, ax1, i1, ax_neg1, c_sqrtd);
-        uint32_t h10, h11; kd_prep_in_lin(&b, h1, Ms[s], D, ksplit, w8a16, i1, i2, &h10, &h11);
-        uint32_t mp = kd_build_swiglu3(&b, h10, h11, tw_g[s], tw_u[s], tw_d[s], &ts_w[s][4], &ts_w[s][7], &ts_w[s][10], Ms[s], D, ksplit, w8a16, act, f0, t1, i1, i2);
+        uint32_t h1p[4]; kd_prep_in_lin(&b, h1, Ms[s], D, ksplit, w8a16, i1, ks_c, h1p);
+        uint32_t mp = kd_build_swiglu3(&b, h1p, tw_g[s], tw_u[s], tw_d[s], &ts_w[s][4], &ts_w[s][7], &ts_w[s][10], Ms[s], D, ksplit, w8a16, act, f0, t1, i1, ks_c);
         xout[s] = op_bin2(&b, ANEURALNETWORKS_ADD, x1, op_bin2(&b, ANEURALNETWORKS_MUL, mp, t_gt1[s], Ms[s], D, act), Ms[s], D, act);
     }
 
     uint32_t mo[2] = {xout[0], xout[1]};
     api->Model_identifyInputsAndOutputs(b.mdl, (uint32_t)ni, ins, 2, mo);
     int r = b.err ? b.err : api->Model_finish(b.mdl);
-    if (r) { api->Model_free(b.mdl); return r; }
+    if (r) { api->Model_free(b.mdl); mb_free_meta(&b); return r; }
     *out_mdl = b.mdl;
+    if (out_n_ops) *out_n_ops = b.n_ops;
+    if (out_op_codes) { *out_op_codes = b.op_codes; b.op_codes = NULL; }
+    mb_free_meta(&b);
     return 0;
 }
+
+typedef struct KdKleinLora KdKleinLora;
+static void kd_klein_lora_free(KdKleinLora *l);
+static int  kd_klein_lora_has_stream(const KdKleinLora *l, int sid);
+static void kd_klein_lora_apply_mat(const KdKleinLora *l, int sid, int mat_idx,
+                                    uint16_t *W, int N, int k_off, int k_len);
+static void kd_klein_lora_log_step(const KdKleinLora *l, double dbl_ms, double sng_ms, int streams, int prefetch);
 
 typedef struct {
     NeuronAPI api;
@@ -472,7 +504,7 @@ typedef struct {
 
     char dir[512];
     char wdir[512];
-    int nb, nd, D, fmt, ksplit, use_w8a16, opt_level, diag;
+    int nb, nd, D, fmt, ksplit, use_w8a16, opt_level, diag, sanity, single_prefetch, step_count;
     int cur_MT, cur_MI, cur_L, alloc_MT, alloc_MI;
     uint32_t l1_kb;
     _Atomic int done;
@@ -493,44 +525,51 @@ typedef struct {
     AhwbMem qt_mem, kt_mem, vt_mem, qi_mem, ki_mem, vi_mem, kj_mem, vj_mem;
     AhwbMem xmem[2], cos_mem, sin_mem, mask_mem;
     uint64_t rope_hash;
+
+    /* On-the-fly LoRA state (NULL when inactive -> byte-exact original path) */
+    KdKleinLora *lora;
+    double step_lora_dbl_ms, step_lora_sng_ms;
+    int step_lora_streams;
 } KdKlein;
 
-static void kd_pack_k2_f16(const uint16_t *src, uint16_t *dst, int D) {
-    const int H = D / 2;
-    uint16_t *d0 = dst, *d1 = dst + (size_t)D * H;
-    for (int r = 0; r < D; r++) {
-        memcpy(d0 + (size_t)r * H, src + (size_t)r * D, (size_t)H * 2);
-        memcpy(d1 + (size_t)r * H, src + (size_t)r * D + H, (size_t)H * 2);
+static void kd_pack_kn_f16(const uint16_t *src, uint16_t *dst, int D, int ksplit) {
+    const int Wk = D / ksplit;
+    for (int p = 0; p < ksplit; p++) {
+        uint16_t *dp = dst + (size_t)p * (size_t)D * (size_t)Wk;
+        for (int r = 0; r < D; r++) {
+            memcpy(dp + (size_t)r * Wk, src + (size_t)r * D + (size_t)p * Wk, (size_t)Wk * 2);
+        }
     }
 }
 
-static void kd_pack_k2_i8(const int8_t *src, int8_t *dst, int D) {
-    const int H = D / 2;
-    int8_t *d0 = dst, *d1 = dst + (size_t)D * H;
-    for (int r = 0; r < D; r++) {
-        memcpy(d0 + (size_t)r * H, src + (size_t)r * D, (size_t)H);
-        memcpy(d1 + (size_t)r * H, src + (size_t)r * D + H, (size_t)H);
+static void kd_pack_kn_i8(const int8_t *src, int8_t *dst, int D, int ksplit) {
+    const int Wk = D / ksplit;
+    for (int p = 0; p < ksplit; p++) {
+        int8_t *dp = dst + (size_t)p * (size_t)D * (size_t)Wk;
+        for (int r = 0; r < D; r++) {
+            memcpy(dp + (size_t)r * Wk, src + (size_t)r * D + (size_t)p * Wk, (size_t)Wk);
+        }
     }
 }
 
 static void kd_klein_store_mat(KdKlein *e, const uint16_t *src_f16, void *dst_w, uint16_t *dst_sc) {
     const int D = e->D;
     if (e->use_w8a16) {
-        if (e->ksplit == 2) {
+        if (e->ksplit > 1) {
             kd_quant_mat_f16_to_q8(src_f16, e->q8_tmp, dst_sc, D, D);
-            kd_pack_k2_i8(e->q8_tmp, (int8_t *)dst_w, D);
+            kd_pack_kn_i8(e->q8_tmp, (int8_t *)dst_w, D, e->ksplit);
         } else {
             kd_quant_mat_f16_to_q8(src_f16, (int8_t *)dst_w, dst_sc, D, D);
         }
-    } else if (e->ksplit == 2) {
-        kd_pack_k2_f16(src_f16, (uint16_t *)dst_w, D);
+    } else if (e->ksplit > 1) {
+        kd_pack_kn_f16(src_f16, (uint16_t *)dst_w, D, e->ksplit);
     } else {
         memcpy(dst_w, src_f16, (size_t)D * D * 2);
     }
 }
 
 /* Read one Klein stream (9 stored matrices -> 13 AHWB buffers in `slot`) from open FILE* */
-static int kd_klein_read_stream(KdKlein *e, FILE *f, int slot) {
+static int kd_klein_read_stream(KdKlein *e, FILE *f, int slot, int sid, int is_dbl) {
     const int D = e->D, fmt = e->fmt;
     void *dst[13] = {0};
     for (int i = 0; i < 13; i++) {
@@ -542,10 +581,21 @@ static int kd_klein_read_stream(KdKlein *e, FILE *f, int slot) {
     int err = 0;
     const size_t b_dd = kd_wbytes((size_t)D * D, fmt);
     const size_t b_3dd = kd_wbytes((size_t)3 * D * D, fmt);
+    const KdKleinLora *lora = kd_klein_lora_has_stream(e->lora, sid) ? e->lora : NULL;
+    double lora_ms = 0.0;
+    #define KD_KL_LORA(mat_idx, wptr, nrows, koff, klen) do { \
+        if (lora) { \
+            double tl0_ = now_ms(); \
+            kd_klein_lora_apply_mat(lora, sid, (mat_idx), (wptr), (nrows), (koff), (klen)); \
+            lora_ms += now_ms() - tl0_; \
+        } \
+    } while (0)
+
     /* 0..3: wq, wk, wv, wo [D, D] */
     for (int m = 0; m < 4 && !err; m++) {
         if (fread(e->raw_mat, 1, b_dd, f) != b_dd) { err = -1; break; }
         kd_unpack_mat_f16_mt(e->raw_mat, e->unp_tmp, D, D, fmt);
+        KD_KL_LORA(m, e->unp_tmp, D, 0, D);
         kd_klein_store_mat(e, e->unp_tmp, dst[m], e->wsc[slot][m]);
     }
     /* 4: w_gate [3*D, D] -> dst[4..6] */
@@ -553,6 +603,7 @@ static int kd_klein_read_stream(KdKlein *e, FILE *f, int slot) {
         if (fread(e->raw_mat, 1, b_3dd, f) != b_3dd) err = -1;
         else {
             kd_unpack_mat_f16_mt(e->raw_mat, e->unp_tmp, 3 * D, D, fmt);
+            KD_KL_LORA(4, e->unp_tmp, 3 * D, 0, D);
             for (int c = 0; c < 3; c++) kd_klein_store_mat(e, e->unp_tmp + (size_t)c * D * D, dst[4 + c], e->wsc[slot][4 + c]);
         }
     }
@@ -561,14 +612,22 @@ static int kd_klein_read_stream(KdKlein *e, FILE *f, int slot) {
         if (fread(e->raw_mat, 1, b_3dd, f) != b_3dd) err = -1;
         else {
             kd_unpack_mat_f16_mt(e->raw_mat, e->unp_tmp, 3 * D, D, fmt);
+            KD_KL_LORA(5, e->unp_tmp, 3 * D, 0, D);
             for (int c = 0; c < 3; c++) kd_klein_store_mat(e, e->unp_tmp + (size_t)c * D * D, dst[7 + c], e->wsc[slot][7 + c]);
         }
     }
-    /* 6..8: w_down0..2 [D, D] -> dst[10..12] */
+    /* 6..8: w_down0..2 [D, D] -> dst[10..12] (K-split 3 chunks of [D, 3*D]) */
     for (int c = 0; c < 3 && !err; c++) {
         if (fread(e->raw_mat, 1, b_dd, f) != b_dd) { err = -1; break; }
         kd_unpack_mat_f16_mt(e->raw_mat, e->unp_tmp, D, D, fmt);
+        KD_KL_LORA(6, e->unp_tmp, D, c * D, D);
         kd_klein_store_mat(e, e->unp_tmp, dst[10 + c], e->wsc[slot][10 + c]);
+    }
+    #undef KD_KL_LORA
+    if (!err && lora) {
+        if (is_dbl) e->step_lora_dbl_ms += lora_ms;
+        else        e->step_lora_sng_ms += lora_ms;
+        e->step_lora_streams++;
     }
     for (int i = 0; i < 13; i++) AHardwareBuffer_unlock(e->wmem[slot][i].buf, NULL);
     return err;
@@ -579,8 +638,8 @@ static int kd_klein_load_double(KdKlein *e, int blk) {
     snprintf(path, sizeof(path), "%s/weights_b%d.f16", e->wdir[0] ? e->wdir : e->dir, blk);
     FILE *f = fopen(path, "rb");
     if (!f) { LOGE("klein open failed: %s", path); return -1; }
-    int err = kd_klein_read_stream(e, f, 0);
-    if (!err) err = kd_klein_read_stream(e, f, 1);
+    int err = kd_klein_read_stream(e, f, 0, blk * 2 + 0, 1);
+    if (!err) err = kd_klein_read_stream(e, f, 1, blk * 2 + 1, 1);
     fclose(f);
     e->loaded_blk[0] = err ? -1 : -100 - blk;
     e->loaded_blk[1] = err ? -1 : -200 - blk;
@@ -593,7 +652,7 @@ static int kd_klein_load_single(KdKlein *e, int blk, int slot) {
     snprintf(path, sizeof(path), "%s/weights_b%d.f16", e->wdir[0] ? e->wdir : e->dir, blk);
     FILE *f = fopen(path, "rb");
     if (!f) { LOGE("klein open failed: %s", path); return -1; }
-    int err = kd_klein_read_stream(e, f, slot);
+    int err = kd_klein_read_stream(e, f, slot, 2 * e->nd + (blk - e->nd), 0);
     fclose(f);
     e->loaded_blk[slot] = err ? -1 : blk;
     return err;
@@ -631,28 +690,41 @@ static int kd_klein_compile_or_restore(
     const char *gn = gnames[gkind & 3];
     double t0 = now_ms();
     struct stat st;
-    if (e->api.Model_restoreFromCompiledNetwork && stat(cpath, &st) == 0 && st.st_size > 1024) {
-        void *cbuf = malloc((size_t)st.st_size);
-        if (cbuf && read_exact(cpath, cbuf, (size_t)st.st_size) == 0) {
-            int rr = e->api.Model_restoreFromCompiledNetwork(out_mdl, out_cmp, cbuf, (size_t)st.st_size);
-            if (rr == 0 && *out_mdl && *out_cmp) {
+    if (e->api.Model_restoreFromCompiledNetwork && stat(cpath, &st) == 0) {
+        if (st.st_size <= 1024) {
+            LOGI("klein %s removing tiny corrupt cache %s (%lld B)", gn, cpath, (long long)st.st_size);
+            unlink(cpath);
+        } else {
+            void *cbuf = malloc((size_t)st.st_size);
+            if (cbuf) {
+                int rd_ok = (read_exact(cpath, cbuf, (size_t)st.st_size) == 0);
+                int rr = rd_ok ? e->api.Model_restoreFromCompiledNetwork(out_mdl, out_cmp, cbuf, (size_t)st.st_size) : -1;
+                if (rr == 0 && *out_mdl && *out_cmp) {
+                    free(cbuf);
+                    LOGI("klein %s restore %.1f ms (%.1f KB)", gn, now_ms() - t0, st.st_size / 1024.0);
+                    return 0;
+                }
+                if (*out_cmp) { e->api.Compilation_free(*out_cmp); *out_cmp = NULL; }
+                if (*out_mdl) { e->api.Model_free(*out_mdl); *out_mdl = NULL; }
+                LOGI("klein %s cache restore failed (rd=%d rr=%d) -> unlinking %s", gn, rd_ok, rr, cpath);
+                unlink(cpath);
                 free(cbuf);
-                LOGI("klein %s restore %.1f ms (%.1f KB)", gn, now_ms() - t0, st.st_size / 1024.0);
-                return 0;
             }
         }
-        free(cbuf);
     }
     t0 = now_ms();
-    int r = 0;
+    int r = 0, n_ops = 0;
+    int32_t *op_codes = NULL;
     if (gkind == KD_KLEIN_G_D1T)
-        r = build_klein_d1_model(&e->api, (uint32_t)MT, (uint32_t)e->D, e->ksplit, e->use_w8a16, out_mdl);
+        r = build_klein_d1_model(&e->api, (uint32_t)MT, (uint32_t)e->D, e->ksplit, e->use_w8a16, out_mdl, &n_ops, &op_codes);
     else if (gkind == KD_KLEIN_G_D1I)
-        r = build_klein_d1_model(&e->api, (uint32_t)MI, (uint32_t)e->D, e->ksplit, e->use_w8a16, out_mdl);
+        r = build_klein_d1_model(&e->api, (uint32_t)MI, (uint32_t)e->D, e->ksplit, e->use_w8a16, out_mdl, &n_ops, &op_codes);
     else if (gkind == KD_KLEIN_G_D2)
-        r = build_klein_d2_model(&e->api, (uint32_t)MT, (uint32_t)MI, (uint32_t)e->D, e->l1_kb, e->ksplit, e->use_w8a16, out_mdl);
+        r = build_klein_d2_model(&e->api, (uint32_t)MT, (uint32_t)MI, (uint32_t)e->D, e->l1_kb, e->ksplit, e->use_w8a16, out_mdl, &n_ops, &op_codes);
     else
-        r = build_klein_single_model(&e->api, (uint32_t)(MT + MI), (uint32_t)e->D, e->l1_kb, e->ksplit, e->use_w8a16, out_mdl);
+        r = build_klein_single_model(&e->api, (uint32_t)(MT + MI), (uint32_t)e->D, e->l1_kb, e->ksplit, e->use_w8a16, out_mdl, &n_ops, &op_codes);
+    if (!r) r = kd_check_model_supported(&e->api, *out_mdl, op_codes, n_ops, gn);
+    free(op_codes);
     const NeuronDevice *d = e->api.mdla;
     if (!r) r = e->api.Compilation_createForDevices(*out_mdl, &d, 1, out_cmp);
     if (!r) e->api.Compilation_setPreference(*out_cmp, ANEURALNETWORKS_PREFER_SUSTAINED_SPEED);
@@ -674,12 +746,8 @@ static int kd_klein_compile_or_restore(
         e->api.Compilation_getCompiledNetworkSize(*out_cmp, &csz) == 0 && csz > 0) {
         void *cbuf = malloc(csz);
         if (cbuf && e->api.Compilation_storeCompiledNetwork(*out_cmp, cbuf, csz) == 0) {
-            char ptmp[660]; snprintf(ptmp, sizeof(ptmp), "%s.part", cpath);
-            FILE *cf = fopen(ptmp, "wb");
-            if (cf) {
-                if (fwrite(cbuf, 1, csz, cf) == csz) { fclose(cf); rename(ptmp, cpath); }
-                else { fclose(cf); unlink(ptmp); }
-            }
+            int wr = kd_write_file_atomic(cpath, cbuf, csz);
+            if (wr != 0) LOGI("klein %s cache write failed rc=%d (%s)", gn, wr, cpath);
         }
         free(cbuf);
     }
@@ -784,12 +852,14 @@ static void kd_klein_free(KdKlein *e) {
     if (e->mdl_d2)  e->api.Model_free(e->mdl_d2);
     if (e->cmp_s)   e->api.Compilation_free(e->cmp_s);
     if (e->mdl_s)   e->api.Model_free(e->mdl_s);
+    kd_klein_lora_free(e->lora);
     free(e->norms_h); free(e->raw_mat); free(e->unp_tmp); free(e->q8_tmp);
     free(e);
 }
 
 static KdKlein *kd_klein_open_impl(const char *dir, const char *wdir, int nb, int max_L) {
     (void)max_L;
+    kd_vdec_mdla_drop();
     KdKlein *e = calloc(1, sizeof(*e));
     if (!e) return NULL;
     e->loaded_blk[0] = -1; e->loaded_blk[1] = -1;
@@ -814,9 +884,12 @@ static KdKlein *kd_klein_open_impl(const char *dir, const char *wdir, int nb, in
     e->createAHWB = (CreateFromAHWB_t)dlsym(e->api.lib, "NeuronMemory_createFromAHardwareBuffer");
     if (!e->createAHWB) { LOGE("klein missing createFromAHWB"); free(e); return NULL; }
 
-    e->l1_kb = 0;
-    if (e->api.getL1MemorySizeKb) e->api.getL1MemorySizeKb(&e->l1_kb);
-    if (e->l1_kb == 0) e->l1_kb = 7168;
+    e->l1_kb = kd_query_l1_kb(&e->api, e->dir);
+    if (!kd_probe_fp16_mdla(&e->api, e->l1_kb)) {
+        LOGE("klein aborted: MDLA FP16 unsupported on %s", e->api.mdla_tag);
+        free(e);
+        return NULL;
+    }
 
     /* Load params_b<i>.f32 and pre-scale K norms by sqrt(128) for L2_NORMALIZATION RMSNorm */
     e->norms_h = calloc((size_t)e->nb * 4 * 128, 2);
@@ -839,11 +912,21 @@ static KdKlein *kd_klein_open_impl(const char *dir, const char *wdir, int nb, in
     }
 
     e->fmt = kd_fmt_of(e->wdir[0] ? e->wdir : e->dir);
-    e->ksplit = kd_read_knob(e->dir, "KD_KSPLIT", 2) == 1 ? 1 : 2;
+    {
+        int def_ks = kd_klein_pick_ksplit(e->l1_kb);
+        int ks_in = kd_read_knob(e->dir, "KD_KSPLIT", def_ks);
+        e->ksplit = (ks_in == 1 || ks_in == 2 || ks_in == 4) ? ks_in : def_ks;
+    }
     e->opt_level = kd_read_knob(e->dir, "KD_OPT", 3);
     if (e->opt_level < 0) e->opt_level = 0;
     if (e->opt_level > 3) e->opt_level = 3;
     e->diag = kd_read_knob(e->dir, "KD_DIAG", 0);
+    e->sanity = kd_read_knob(e->dir, "KD_SANITY", 1);
+    {
+        long long avail_mb = read_mem_avail_mb();
+        int def_pf = (avail_mb > 0 && avail_mb < 2600) ? 0 : 1;
+        e->single_prefetch = kd_read_knob(e->dir, "KD_PREFETCH", def_pf) ? 1 : 0;
+    }
     e->use_w8a16 = 0;
     if (e->fmt == 3 && kd_read_knob(e->dir, "KD_W8A16", 0) != 0) {
         e->use_w8a16 = kd_probe_w8a16_bmm(&e->api, e->l1_kb);
@@ -865,9 +948,9 @@ static KdKlein *kd_klein_open_impl(const char *dir, const char *wdir, int nb, in
     if (e->use_w8a16) e->q8_tmp = malloc((size_t)e->D * e->D);
     if (!e->raw_mat || !e->unp_tmp || (e->use_w8a16 && !e->q8_tmp)) { kd_klein_free(e); return NULL; }
 
-    LOGI("klein open OK: %d blocks (nd=%d ns=%d) D=%d fmt=%s path=%s ksplit=%d opt=%d diag=%d %s L1=%u KB | avail=%lld MB rss=%lld MB",
+    LOGI("klein open OK: %d blocks (nd=%d ns=%d) D=%d fmt=%s path=%s ksplit=%d opt=%d diag=%d sanity=%d prefetch=%d %s L1=%u KB | avail=%lld MB rss=%lld MB",
          e->nb, e->nd, e->nb - e->nd, e->D, e->fmt == 1 ? "q8" : e->fmt == 2 ? "q4" : e->fmt == 3 ? "i8" : "fp16",
-         e->use_w8a16 ? "w8a16" : "fp16", e->ksplit, e->opt_level, e->diag, e->api.mdla_tag,
+         e->use_w8a16 ? "w8a16" : "fp16", e->ksplit, e->opt_level, e->diag, e->sanity, e->single_prefetch, e->api.mdla_tag,
          e->l1_kb, read_mem_avail_mb(), read_rss_mb());
     return e;
 }
@@ -913,7 +996,7 @@ static int kd_klein_run_d1(
     const size_t x_b = (size_t)M * D * 2;
     const size_t r_b = (size_t)M * 64 * 2;
     const size_t full_b = (size_t)D * D * (e->use_w8a16 ? 1u : 2u);
-    const size_t half_b = full_b / 2;
+    const size_t part_b = full_b / (size_t)e->ksplit;
     NeuronExecution *exe = NULL;
     int err = e->api.Execution_create(cmp, &exe);
     if (!err && e->api.Execution_setBoostHint) e->api.Execution_setBoostHint(exe, 100);
@@ -927,11 +1010,8 @@ static int kd_klein_run_d1(
     if (!err) err = e->api.Execution_setInput(exe, idx++, NULL, qn, 128 * 2);
     if (!err) err = e->api.Execution_setInput(exe, idx++, NULL, kn, 128 * 2);
     for (int k = 0; k < 3 && !err; k++) {
-        if (e->ksplit == 2) {
-            err = e->api.Execution_setInputFromMemory(exe, idx++, NULL, e->wmem[s][k].mem, 0, half_b);
-            if (!err) err = e->api.Execution_setInputFromMemory(exe, idx++, NULL, e->wmem[s][k].mem, half_b, half_b);
-        } else {
-            err = e->api.Execution_setInputFromMemory(exe, idx++, NULL, e->wmem[s][k].mem, 0, full_b);
+        for (int p = 0; p < e->ksplit && !err; p++) {
+            err = e->api.Execution_setInputFromMemory(exe, idx++, NULL, e->wmem[s][k].mem, (size_t)p * part_b, part_b);
         }
     }
     if (e->use_w8a16) {
@@ -982,6 +1062,9 @@ static int kd_klein_step_impl(
 
     double ts0 = now_ms();
     atomic_store(&e->done, 0);
+    e->step_lora_dbl_ms = 0.0;
+    e->step_lora_sng_ms = 0.0;
+    e->step_lora_streams = 0;
 
     /* Compact text bucket MT in {64, 128, 256, 512, ...} and pad MI minimally so both MI and L=MT+MI fit L1 nq */
     int MT = 64;
@@ -1124,7 +1207,7 @@ static int kd_klein_step_impl(
     const size_t rope_bytes = (size_t)L * 64 * 2;
     const size_t mask_bytes = (size_t)L * 2;
     const size_t full_b = (size_t)D * D * (e->use_w8a16 ? 1u : 2u);
-    const size_t half_b = full_b / 2;
+    const size_t part_b = full_b / (size_t)e->ksplit;
     double mdla_ms = 0.0, io_ms = 0.0;
 
     /* 1. Double Blocks (0 .. nd-1): 2-stage zero-SLICE / zero-asymmetric-CONCAT execution */
@@ -1177,11 +1260,8 @@ static int kd_klein_step_impl(
                 if (!err) err = e->api.Execution_setInput(exe, idx++, NULL, d_gt[s][1], (size_t)D * 2);
             }
             for (int s = 0; s < 2 && !err; s++) for (int k = 3; k < 13 && !err; k++) {
-                if (e->ksplit == 2) {
-                    err = e->api.Execution_setInputFromMemory(exe, idx++, NULL, e->wmem[s][k].mem, 0, half_b);
-                    if (!err) err = e->api.Execution_setInputFromMemory(exe, idx++, NULL, e->wmem[s][k].mem, half_b, half_b);
-                } else {
-                    err = e->api.Execution_setInputFromMemory(exe, idx++, NULL, e->wmem[s][k].mem, 0, full_b);
+                for (int p = 0; p < e->ksplit && !err; p++) {
+                    err = e->api.Execution_setInputFromMemory(exe, idx++, NULL, e->wmem[s][k].mem, (size_t)p * part_b, part_b);
                 }
             }
             if (e->use_w8a16) {
@@ -1198,6 +1278,7 @@ static int kd_klein_step_impl(
             if (exe) e->api.Execution_free(exe);
         }
         if (!err && e->diag) kd_klein_diag_quads("d2_xi", i, &e->xi_mem[nxt_x], 0, MI, D);
+        if (!err && e->sanity && i == 0) err = kd_check_first_block_f16("klein_d2_xi", i, &e->xi_mem[nxt_x], 0, MI, D, e->step_count == 0);
         if (!err) atomic_store(&e->done, i + 1);
         else LOGE("klein double block %d failed rc=%d", i, err);
     }
@@ -1220,16 +1301,23 @@ static int kd_klein_step_impl(
         io_ms += now_ms() - tj0;
     }
 
-    /* 2. Single Blocks (nd .. nb-1): double-buffered ping-pong weight prefetch */
-    if (!err && nd < nb) {
+    /* 2. Single Blocks (nd .. nb-1): double-buffered ping-pong weight prefetch (or 1-slot sync streaming on tight RAM) */
+    if (!err && nd < nb && e->single_prefetch) {
         double tio0 = now_ms();
         err = kd_klein_load_single(e, nd, nd & 1);
         io_ms += now_ms() - tio0;
     }
     for (int i = nd; i < nb && !err; i++) {
         if (atomic_load(&g_abort)) { err = -99; break; }
-        int cur_slot = i & 1, nxt_slot = (i + 1) & 1;
-        int do_pf = (i + 1 < nb);
+        int cur_slot = e->single_prefetch ? (i & 1) : 0;
+        int nxt_slot = (i + 1) & 1;
+        if (!e->single_prefetch) {
+            double tio0 = now_ms();
+            err = kd_klein_load_single(e, i, cur_slot);
+            io_ms += now_ms() - tio0;
+            if (err) break;
+        }
+        int do_pf = e->single_prefetch && (i + 1 < nb);
         KdKleinPfArg pfa = { e, i + 1, nxt_slot, 0 };
         pthread_t pth;
         if (do_pf) pthread_create(&pth, NULL, kd_klein_pf_fn, &pfa);
@@ -1253,11 +1341,8 @@ static int kd_klein_step_impl(
         if (!err) err = e->api.Execution_setInput(exe, idx++, NULL, nrm + 0 * 128, 128 * 2);
         if (!err) err = e->api.Execution_setInput(exe, idx++, NULL, nrm + 1 * 128, 128 * 2);
         for (int k = 0; k < 13 && !err; k++) {
-            if (e->ksplit == 2) {
-                err = e->api.Execution_setInputFromMemory(exe, idx++, NULL, e->wmem[cur_slot][k].mem, 0, half_b);
-                if (!err) err = e->api.Execution_setInputFromMemory(exe, idx++, NULL, e->wmem[cur_slot][k].mem, half_b, half_b);
-            } else {
-                err = e->api.Execution_setInputFromMemory(exe, idx++, NULL, e->wmem[cur_slot][k].mem, 0, full_b);
+            for (int p = 0; p < e->ksplit && !err; p++) {
+                err = e->api.Execution_setInputFromMemory(exe, idx++, NULL, e->wmem[cur_slot][k].mem, (size_t)p * part_b, part_b);
             }
         }
         if (e->use_w8a16) {
@@ -1278,6 +1363,7 @@ static int kd_klein_step_impl(
         io_ms += now_ms() - tw0;
 
         if (!err && e->diag && (i == nd || i == nb - 1)) kd_klein_diag_quads("s_xi", i, &e->xmem[nxt_x], MT, MI, D);
+        if (!err && e->sanity && i == nd) err = kd_check_first_block_f16("klein_s_xi", i, &e->xmem[nxt_x], MT, MI, D, e->step_count == 0);
         if (!err) atomic_store(&e->done, i + 1);
         else LOGE("klein single block %d failed rc=%d", i, err);
     }
@@ -1303,9 +1389,11 @@ static int kd_klein_step_impl(
     }
     AHardwareBuffer_unlock(e->xmem[nb & 1].buf, NULL);
 
+    e->step_count++;
     LOGI("klein step (MT=%d MI=%d L=%d): total %.2fs (mdla %.2fs = %.1f ms/blk, io %.2fs) | avail=%lld MB rss=%lld MB",
          MT, MI, L, (now_ms() - ts0) / 1e3, mdla_ms / 1e3, mdla_ms / nb, io_ms / 1e3,
          read_mem_avail_mb(), read_rss_mb());
+    if (e->lora) kd_klein_lora_log_step(e->lora, e->step_lora_dbl_ms, e->step_lora_sng_ms, e->step_lora_streams, e->single_prefetch);
     return 0;
 }
 
