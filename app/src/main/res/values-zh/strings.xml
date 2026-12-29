@@ -94,6 +94,7 @@
     <string name="pictures_the_classifier_rates_as">"分类器判定为成人内容的图片将会显示并保存。涉及未成年人的内容仍会被拦截。你需对自己生成的内容负责。"</string>
     <string name="turn_on">"开启"</string>
     <string name="preparing">"准备中…"</string>
+    <string name="first_at_this_size">"首次使用此尺寸，正在为 NPU 做准备，约需半分钟，之后会直接开始"</string>
     <string name="progress">"进度"</string>
     <string name="kroma_is_working">"Metheus 正在运行"</string>
     <string name="prompt_too_long_only_the">"提示词过长：%2$s 个词元中只使用前 %1$s 个"</string>
@@ -497,4 +498,6 @@
     <string name="fixed_prompt_hint">"仅对此模型，始终加在提示词前面"</string>
     <string name="negative_prompt">"负面提示词"</string>
     <string name="storage_unavailable">暂时无法访问手机存储。请关闭应用，稍后再打开。</string>
+    <string name="model_stand_in">"此手机上没有 %1$s，已改用 %2$s 打开。"</string>
+    <string name="newer_version">"新版本 %1$s 已发布。点按打开下载页面。"</string>
 </resources>

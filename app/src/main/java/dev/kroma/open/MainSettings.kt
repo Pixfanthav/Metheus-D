@@ -106,6 +106,8 @@ internal fun MainActivity.storageCard(): View {
                         { ask(d.name, b) { setLoraList(kind, loraList(kind).filterNot { it.first == d.name }); dropLoraCopies(kind, d); d.deleteRecursively(); Logs.add("lora deleted"); fill() } }) }
                 if (ls.isNotEmpty()) secs.add(Sec(kind, "LoRA", ls))
             }
+            val prep = Prepared.all(models.root).toList(); val mine = Custom.list(models.root)
+            fun prepKind(d: File) = mine.firstOrNull { d.path.startsWith(it.dir.path + "/") }?.kind ?: ModelKind.entries.map { it.id }.firstOrNull { d.path.startsWith(File(models.root, it + "_bundle").path + "/") } ?: "anima"
             // the LoRA-baked weights: beside the bundle's engine and beside each imported model's
             val bakedAt = ModelKind.entries.map { File(models.root, "${it.id}_bundle") to it.id } + Custom.list(models.root).map { it.dir to it.kind }
             for (k in ModelKind.entries) { val baked = bakedAt.filter { it.second == k.id }
@@ -126,7 +128,11 @@ internal fun MainActivity.storageCard(): View {
                 return fs.map { (label, l) -> val b = l.sumOf { size(it) }
                     Triple(label, b, { ask(label, b) { l.forEach { it.deleteRecursively() }; Logs.add("lora copy deleted: $label"); fill() } }) }
             }
-            val all = baked + extra(k.id)
+            // what the engine prepared for the NPU, a model's or its VAE's folder a line; made again when it is needed
+            fun npu(kind: String) = prep.filter { (d, _) -> prepKind(d) == kind }.map { (d, l) -> val b = l.sumOf { it.length() }
+                val label = (if (d.path.startsWith(Custom.root(models.root).path)) d.parentFile!!.name else ModelKind.family(kind)) + (if (d.name == "vae") "  ·  VAE" else "") + "  ·  NPU"
+                Triple(label, b, { ask(label, b) { l.forEach { it.delete() }; Logs.add("prepared files deleted: ${l.size}"); fill() } }) }
+            val all = baked + extra(k.id) + npu(k.id)
             if (all.isNotEmpty()) secs.add(Sec(k.id, tr(R.string.prepared_copies), all)) }
             // the pictures kept in the app: those already in the gallery or a file, and those not saved anywhere yet
             val done = Pictures.saved(this); val (savedPics, newPics) = Pictures.all(this).partition { it.name in done }
@@ -394,8 +400,8 @@ internal fun MainActivity.extendedPanel(rebuild: () -> Unit): LinearLayout {
     val samplers = Advanced.samplers()
     // as lists that open from one row each: chips filled the screen once there were more than a few
     val samplerRow = dropdown(tr(R.string.adv_sampler), samplers.map { samplerLabel(it) }, samplers.indexOf(Advanced.sampler), samplers.map { Advanced.samplerHint(it) }) { Advanced.sampler = samplers[it] }.first
-    val scheds = Advanced.schedulers()
-    val schedRow = dropdown(tr(R.string.adv_scheduler), scheds.map { Advanced.schedLabel(it) }, scheds.indexOf(Advanced.scheduler)) { Advanced.scheduler = scheds[it] }.first
+    val scheds = Advanced.schedulers(); var shiftOn: (() -> Unit)? = null
+    val schedRow = dropdown(tr(R.string.adv_scheduler), scheds.map { Advanced.schedLabel(it) }, scheds.indexOf(Advanced.scheduler)) { Advanced.scheduler = scheds[it]; shiftOn?.invoke() }.first
     // a slider with a label that shows its value: v = from + step * position
     fun slider(label: (Float) -> String, from: Float, step: Float, count: Int, now: Float, save: (Float) -> Unit): Pair<TextView, SeekBar> {
         val tv = note(label(now))
@@ -408,6 +414,8 @@ internal fun MainActivity.extendedPanel(rebuild: () -> Unit): LinearLayout {
         return tv to sb
     }
     val (shiftTv, shiftSb) = slider({ tr(R.string.adv_shift, "%.1f".format(it)) }, 1f, 0.5f, 18, Advanced.shift) { Advanced.shift = it }
+    // a model's own schedule takes no shift: the slider rests until another is picked
+    shiftOn = { val u = Advanced.scheduler !in Advanced.OWN; shiftSb.isEnabled = u; shiftSb.alpha = if (u) 1f else 0.35f; shiftTv.alpha = shiftSb.alpha }; shiftOn?.invoke()
     val (cfgTv, cfgSb) = slider({ tr(R.string.adv_cfg, "%.1f".format(it)) }, 1f, 0.5f, 18, Advanced.cfg) { Advanced.cfg = it }
     // side by side, each under its own value
     fun half(tv: TextView, sb: SeekBar) = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; tv.setPadding(px(14), 0, 0, px(6)); addView(tv); addView(sb) }
@@ -418,7 +426,7 @@ internal fun MainActivity.extendedPanel(rebuild: () -> Unit): LinearLayout {
     if (loraModel == "yue" || loraModel == "zimage")
         return column(note(tr(R.string.this_model_samples_in_its_own)),
             graphBtn, heatBtn, stopBtn)
-    val ownLoop = loraModel == "klein" || loraModel == "klein9" || loraModel == "sdxl"
+    val ownLoop = loraModel == "sdxl"
     return column(*listOfNotNull(note(tr(R.string.adv_help)),
         when (loraModel) {
             "moss" -> note(tr(R.string.these_apply_to_moss_image_turbo))
@@ -426,7 +434,7 @@ internal fun MainActivity.extendedPanel(rebuild: () -> Unit): LinearLayout {
             "klein", "klein9", "zimage", "sdxl" -> null          // no per-model line: the Anima wording would be wrong for them
             else -> note(tr(R.string.these_apply_to_anima_a_turbo))
         },
-        // Klein and SDXL run their own sampling loops: only CFG and the negative apply to them
+        // SDXL runs its own sampling loop: only CFG and the negative apply to it
         *(if (ownLoop) arrayOf<View>(half(cfgTv, cfgSb)) else arrayOf(samplerRow, schedRow, row(half(shiftTv, shiftSb), half(cfgTv, cfgSb)))),
         // the turbo line is Anima's own: under another model it read as if that model were made for 1 too
         note(tr(R.string.adv_cfg_help) + if (loraModel == "anima") " " + tr(R.string.adv_cfg_anima) else ""), graphBtn, heatBtn, stopBtn,

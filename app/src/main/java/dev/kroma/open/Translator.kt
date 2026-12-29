@@ -54,21 +54,30 @@ object Translator {
         }
     }
 
-    /** the longest glossary names found in src, not overlapping, at most cap; a name of two letters only as a whole comma item */
-    private fun glossary(root: File, src: String, cap: Int = 24): List<Pair<String, String>> {
-        val (names, map) = gloss(root); val used = BooleanArray(src.length); val items = src.split(",").map { it.trim() }.toSet(); val out = ArrayList<Pair<String, String>>()
-        for (n in names) {
-            val i = src.indexOf(n); if (i < 0 || (i until i + n.length).any { used[it] }) continue
-            if (n.length < 3 && n !in items) continue
+    /** the app's own words for a language (assets/gloss/<lang>.tsv): the everyday ones the model gets wrong (a bob cut came out bald); they go before gloss.json's */
+    private val own = java.util.concurrent.ConcurrentHashMap<String, Map<String, String>>()
+    private fun own(ctx: Context, lang: String): Map<String, String> = own.getOrPut(lang) { runCatching { ctx.assets.open("gloss/$lang.tsv").use { parse(it.bufferedReader().readText()) } }.getOrDefault(emptyMap()) }
+    internal fun parse(tsv: String): Map<String, String> = tsv.lines().filter { !it.startsWith("#") }.mapNotNull { l -> l.split('\t').takeIf { it.size == 2 }?.let { it[0] to it[1] } }.toMap()
+    private val AFTER = Regex("^(?:을|를|이|가|은|는|도|에|와|과|의|로|만|한|인|으로|에서)(?![가-힣])")
+    /** where [n] stands in [s] as a word: a Korean one at a word's start, and one of two letters with nothing but a particle after it */
+    internal fun wordAt(s: String, n: String): Int { var i = s.indexOf(n); if (n[0] !in '가'..'힣') return i
+        while (i >= 0) { val r = s.substring(i + n.length); if ((i == 0 || s[i - 1] !in '가'..'힣') && (n.length > 2 || r.isEmpty() || r[0] !in '가'..'힣' || AFTER.containsMatchIn(r))) return i; i = s.indexOf(n, i + 1) }
+        return -1 }
+    /** the longest glossary names found in src, not overlapping, at most cap; one of gloss.json's of two letters only as a whole comma item */
+    internal fun glossary(of: Pair<List<String>, Map<String, String>>, own: Map<String, String>, src: String, cap: Int = 24): List<Pair<String, String>> {
+        val used = BooleanArray(src.length); val items = src.split(",").map { it.trim() }.toSet(); val out = ArrayList<Pair<String, String>>(); val map = of.second + own
+        for (n in (own.keys.filter { it in src } + of.first.filter { it !in own && it in src }).sortedByDescending { it.length }) {
+            val i = if (n in own) wordAt(src, n) else src.indexOf(n); if (i < 0 || (i until i + n.length).any { used[it] }) continue
+            if (n.length < 3 && n !in items && n !in own) continue
             for (k in i until i + n.length) used[k] = true
             out.add(n to map.getValue(n)); if (out.size >= cap) break
         }
         return out
     }
 
-    private fun format(root: File, src: String, lang: String): String {
+    private fun format(ctx: Context, root: File, src: String, lang: String): String {
         val sb = StringBuilder("<|plamo:tag|>dataset<|plamo:msg|>translation<|plamo:tag|>context<|plamo:msg|>").append(CTX)
-        val g = glossary(root, src)
+        val g = glossary(gloss(root), own(ctx, lang), src)
         if (g.isNotEmpty()) { sb.append("<|plamo:tag|>glossary"); for ((s, t) in g) sb.append("<|plamo:index|>").append(s).append("<|plamo:item|>").append(t) }
         return sb.append("<|plamo:tag|>input<|plamo:key|>lang<|plamo:val|>").append(lang).append("<|plamo:msg|>").append(src)
             .append("<|plamo:tag|>output<|plamo:key|>lang<|plamo:val|>en<|plamo:msg|>").toString()
@@ -106,7 +115,7 @@ object Translator {
         if (!present(root)) { log("translation: no PLaMo model (plamo/$GGUF)"); return null }
         val exe = File(ctx.applicationInfo.nativeLibraryDir, "libllamacomp.so"); if (!exe.isFile) { log("translation: libllamacomp.so missing"); return null }
         val t0 = System.currentTimeMillis()
-        val inp = File(ctx.cacheDir, "plamo_in.txt").apply { writeText(format(root, src, lang)) }
+        val inp = File(ctx.cacheDir, "plamo_in.txt").apply { writeText(format(ctx, root, src, lang)) }
         val cmd = listOf(exe.absolutePath, "-m", File(root, "plamo/$GGUF").absolutePath, "-f", inp.absolutePath, "-n", "256", "--temp", "0",
             "-t", "4", "-c", "2048", "-no-cnv", "--no-display-prompt", "-r", "<|plamo:tag|>")
         return runCatching {

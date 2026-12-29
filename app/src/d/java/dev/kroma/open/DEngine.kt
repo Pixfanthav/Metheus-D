@@ -11,14 +11,23 @@ object DEngine {
 
     fun hwInfo(): String = if (!loaded) "libkdengine not loaded" else runCatching { nHwInfo() }.getOrElse { "DEngine error: ${it.message}" }
 
+    /** told once in a call that compiles the graphs of a new size (half a minute, then they are kept) */
+    @Volatile var onMaking: (() -> Unit)? = null
+    private inline fun <T> watched(run: () -> T): T {
+        val tell = onMaking ?: return run()
+        val done = java.util.concurrent.CountDownLatch(1)
+        val t = Thread({ runCatching { while (!done.await(700, java.util.concurrent.TimeUnit.MILLISECONDS)) if (nMaking()) { tell(); break } } }, "d-making").apply { isDaemon = true; start() }
+        try { return run() } finally { done.countDown(); t.join() }
+    }
+
     fun open(dir: File, wdir: String, blocks: Int, tokens: Int, ctxLen: Int): Long {
         if (!loaded || !File(dir, "embed.f16").exists()) return 0L
-        return nOpen(dir.absolutePath, wdir, blocks, tokens, ctxLen)
+        return watched { nOpen(dir.absolutePath, wdir, blocks, tokens, ctxLen) }
     }
 
     fun step(h: Long, patches: FloatArray, ctx: FloatArray, cos: FloatArray, sin: FloatArray,
              kvalid: Int, mods: FloatArray, fmod: FloatArray, res: FloatArray): Int =
-        nStep(h, patches, ctx, cos, sin, kvalid, mods, fmod, res)
+        watched { nStep(h, patches, ctx, cos, sin, kvalid, mods, fmod, res) }
 
     /** the LoRA set ([LoraSet]) added to the weights as each block is read; the Linears it changes, or a negative code */
     fun lora(h: Long, set: File): Int = if (h == 0L || !loaded) -4 else nLora(h, set.absolutePath)
@@ -31,7 +40,7 @@ object DEngine {
     fun kteClose(h: Long) { if (h != 0L) nKteClose(h) }
 
     fun vdec(dir: File, z: FloatArray, H: Int, W: Int, qwen: Boolean, px: IntArray): Int =
-        if (!loaded || !File(dir, "vdec.w").isFile) -1 else nVdec(dir.absolutePath, z, H, W, if (qwen) 1 else 0, px)
+        if (!loaded || !File(dir, "vdec.w").isFile) -1 else watched { nVdec(dir.absolutePath, z, H, W, if (qwen) 1 else 0, px) }
 
     /** the VAE decoder on the MDLA (its own fallback is the CPU) or on the CPU only; read by the library at every tile */
     var vaeNpu = true
@@ -56,7 +65,7 @@ object DEngine {
     fun k2Open(dir: File, wdir: String, nb: Int, tokens: Int): Long =
         if (!loaded || !File(dir, "klein.txt").isFile) 0L else nK2Open(dir.absolutePath, wdir, nb, tokens)
     fun k2Step(h: Long, seq: java.nio.FloatBuffer, tvec: java.nio.FloatBuffer, cos: java.nio.FloatBuffer, sin: java.nio.FloatBuffer,
-               ka: Int, kb: Int, ka2: Int, kb2: Int): Int = nK2Step(h, seq, tvec, cos, sin, ka, kb, ka2, kb2)
+               ka: Int, kb: Int, ka2: Int, kb2: Int): Int = watched { nK2Step(h, seq, tvec, cos, sin, ka, kb, ka2, kb2) }
     fun k2Lora(h: Long, set: File): Int = if (h == 0L || !loaded) -4 else nK2Lora(h, set.absolutePath)
     fun k2Progress(h: Long): Int = if (h != 0L) nK2Progress(h) else 0
     fun k2Close(h: Long) { if (h != 0L) nK2Close(h) }
@@ -69,11 +78,15 @@ object DEngine {
     @JvmStatic private external fun nProgress(h: Long): Int
     @JvmStatic private external fun nClose(h: Long)
     @JvmStatic private external fun nAbort(v: Int)
+    @JvmStatic private external fun nMaking(): Boolean
     @JvmStatic private external fun nKteOpen(dir: String): Long
     @JvmStatic private external fun nKteEncode(h: Long, emb: String, ids: IntArray, out: FloatArray): Int
     @JvmStatic private external fun nKteClose(h: Long)
     @JvmStatic private external fun nVdec(dir: String, z: FloatArray, H: Int, W: Int, qw: Int, px: IntArray): Int
     @JvmStatic private external fun nVdecDrop()
+    @JvmStatic private external fun nVenc(dir: String, rgb: FloatArray, H: Int, W: Int, mean: FloatArray): Int
+    /** FLUX.2's VAE encoder (fvenc.w in [dir]), the picture whole: rgb [3 x H x W] in -1..1, both in 16s -> mean [32 x H/8 x W/8]. 0 on the NPU, 1 on the CPU, below 0 not done */
+    fun venc(dir: String, rgb: FloatArray, H: Int, W: Int, mean: FloatArray): Int = if (!loaded) -1 else watched { nVenc(dir, rgb, H, W, mean) }
     @JvmStatic private external fun nDirect(bytes: Long): java.nio.ByteBuffer?
     @JvmStatic private external fun nFreeDirect(b: java.nio.ByteBuffer)
     @JvmStatic private external fun nMossAux(path: String): Long

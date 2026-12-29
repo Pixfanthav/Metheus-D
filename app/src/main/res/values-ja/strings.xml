@@ -94,6 +94,7 @@
     <string name="pictures_the_classifier_rates_as">"分類モデルが成人向けと判定した画像も表示・保存されるようになります。未成年者に関わる内容は引き続きブロックされます。生成した内容についての責任は利用者にあります。"</string>
     <string name="turn_on">"オンにする"</string>
     <string name="preparing">"準備中…"</string>
+    <string name="first_at_this_size">"このサイズは初めてなので、NPU用に準備しています。30秒ほどかかりますが、次からはすぐに始まります"</string>
     <string name="progress">"進行状況"</string>
     <string name="kroma_is_working">"Metheus 実行中"</string>
     <string name="prompt_too_long_only_the">"プロンプトが長すぎます: %2$s トークンのうち先頭 %1$s トークンだけを使います"</string>
@@ -497,4 +498,6 @@
     <string name="fixed_prompt_hint">"このモデルだけ、プロンプトの前に常に付きます"</string>
     <string name="negative_prompt">"ネガティブプロンプト"</string>
     <string name="storage_unavailable">現在、端末のストレージを利用できません。アプリを閉じて、しばらくしてから開き直してください。</string>
+    <string name="model_stand_in">"%1$s がこの端末にないため、%2$s で開きました。"</string>
+    <string name="newer_version">"新しいバージョン %1$s が公開されています。タップするとページを開きます。"</string>
 </resources>

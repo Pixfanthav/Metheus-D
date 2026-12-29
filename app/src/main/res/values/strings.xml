@@ -97,6 +97,7 @@
     <string name="pictures_the_classifier_rates_as">"Pictures the classifier rates as adult content will be shown and saved. Content involving minors stays blocked. You are responsible for what you generate."</string>
     <string name="turn_on">"Turn on"</string>
     <string name="preparing">"Preparing…"</string>
+    <string name="first_at_this_size">"First time at this size: getting the model ready for the NPU takes about half a minute, once"</string>
     <string name="progress">"Progress"</string>
     <string name="kroma_is_working">"Metheus is working"</string>
     <string name="prompt_too_long_only_the">"Prompt too long: only the first %1$s of %2$s tokens are used"</string>
@@ -501,4 +502,6 @@
     <string name="fixed_prompt_hint">"Always put before the prompt, for this model only"</string>
     <string name="negative_prompt">"Negative prompt"</string>
     <string name="storage_unavailable">The phone\'s storage is not available right now. Close the app and open it again in a moment.</string>
+    <string name="model_stand_in">"%1$s is not on this phone, so %2$s was opened."</string>
+    <string name="newer_version">"Version %1$s is out. Tap to open its page."</string>
 </resources>

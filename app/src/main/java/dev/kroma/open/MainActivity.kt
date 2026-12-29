@@ -175,8 +175,8 @@ class MainActivity : Activity() {
     }.onFailure { Logs.add("start image upright: ${it.message}") } }
     internal fun imgStart() = File(cacheDir, if (apiTask != null || noStart) "img_start.api_none" else "img_start.img")   // a picture asked for over the local API: none
     /** Klein's reference pictures: the start image and up to two more (a multiple pick) */
-    /** Dimensity: the VAE's encoder does not run here yet, so there is no start or reference picture */
-    internal val noStart by lazy { Chip.detect()?.arch == "mdla" }
+    /** Dimensity: only FLUX.2's VAE encoder runs here, so no other model takes a start picture */
+    internal val noStart get() = Chip.detect()?.arch == "mdla" && !loraModel.startsWith("klein")
     internal fun imgRefs() = if (apiTask != null || noStart) emptyList() else listOf(imgStart(), File(cacheDir, "img_ref2.img"), File(cacheDir, "img_ref3.img")).filter { it.isFile }
     /** the start picture's button: img2img's start for Krea 2 / Anima, the reference to edit for FLUX.2 Klein (KleinGen.Ref) */
     /** whether [model] (Krea 2, Klein) takes its start pictures as references to edit (up to 3) or one start picture for img2img;
@@ -236,6 +236,7 @@ class MainActivity : Activity() {
         Look.load(this); setTheme(Look.style)
         super.onCreate(savedInstanceState)
         Chip.trial = BuildConfig.DEBUG && prefs.getBoolean("trial_chip", false)
+        if (Chip.detect()?.arch == "mdla") DEngine.onMaking = { status(tr(R.string.first_at_this_size)) }
         if (Chip.detect()?.arch == "mdla") DEngine.vaeNpu = !BuildConfig.DEBUG || prefs.getBoolean("vae_npu", true)
         Folders.decide(this)   // before the terms screen: whether this phone used the app as Kroma
         // through decorView, which makes the window's decor first: window.insetsController before it exists threw (a NullPointerException
@@ -598,7 +599,11 @@ class MainActivity : Activity() {
             .ifEmpty { if (uiPreview || noModels) models.offered().filter { it.isModel }.ifEmpty { listOf(Models.Pack("krea", "Krea 2 Turbo", true, emptyList()), Models.Pack("anima", "Anima Turbo", true, emptyList())) }
                        else emptyList() }
         // the saved model when it can draw, else the first that can (a pack kept without its built-in model and no fine-tune cannot)
-        var modelId = installed.firstOrNull { it.id == prefs.getString("model", "") && usable(it) }?.id ?: installed.firstOrNull { usable(it) }?.id ?: installed.first().id
+        val asked = prefs.getString("model", "").orEmpty(); val can = installed.filter { usable(it) }.map { it.id }
+        var modelId = standIn(asked, can) ?: installed.first().id
+        // another model than the one asked for is never opened without a word
+        if (modelId != asked && asked.isNotEmpty() && can.isNotEmpty() && !uiPreview) { prefs.edit().putString("model", modelId).apply()
+            Logs.add("model $asked is not here: $modelId opened"); val said = tr(R.string.model_stand_in, ModelKind.of(asked)?.full ?: asked, ModelKind.of(modelId)?.full ?: modelId); window.decorView.post { status(said) } }
         // the prompt box holds a song's style for YuE2 and the picture's prompt for the image models: each kept apart, swapped as the model changes
         var textKey = promptKey(modelId)
         trSet = true; promptEt.setText(prefs.getString(textKey, "")); trSet = false
@@ -1173,6 +1178,6 @@ class MainActivity : Activity() {
         // each chip's set is its own compiled model.
         /** the built-in Anima's version, shown in its name (people training LoRAs need to know it) */
         @Volatile var animaVer = "1.1"
-        fun modelName(c: Chip, id: String = "krea", fmt: String = "fp16") = (ModelKind.of(id) ?: ModelKind.KREA).full + (if (id == "anima") " $animaVer" else "") + " (for ${c.npu} NPU, $fmt)"
+        fun modelName(c: Chip, id: String = "krea", fmt: String = "fp16") = (ModelKind.of(id) ?: ModelKind.KREA).full + (if (id == "anima") " $animaVer" else "") + " (for ${c.title}, ${c.npu}, $fmt)"
     }
 }

@@ -94,6 +94,7 @@
     <string name="pictures_the_classifier_rates_as">"分類器判定為成人內容的圖片也會顯示並儲存。涉及未成年人的內容仍會被封鎖。你須為自己產生的內容負責。"</string>
     <string name="turn_on">"開啟"</string>
     <string name="preparing">"準備中…"</string>
+    <string name="first_at_this_size">"首次使用此尺寸，正在為 NPU 做準備，約需半分鐘，之後會直接開始"</string>
     <string name="progress">"進度"</string>
     <string name="kroma_is_working">"Metheus 正在執行"</string>
     <string name="prompt_too_long_only_the">"提示詞過長：%2$s 個 token 中只使用前 %1$s 個"</string>
@@ -497,4 +498,6 @@
     <string name="fixed_prompt_hint">"僅對此模型，總是加在提示詞前面"</string>
     <string name="negative_prompt">"負面提示詞"</string>
     <string name="storage_unavailable">暫時無法存取手機儲存空間。請關閉應用程式，稍後再開啟。</string>
+    <string name="model_stand_in">"此手機上沒有 %1$s，已改用 %2$s 開啟。"</string>
+    <string name="newer_version">"新版本 %1$s 已發布。點按開啟下載頁面。"</string>
 </resources>

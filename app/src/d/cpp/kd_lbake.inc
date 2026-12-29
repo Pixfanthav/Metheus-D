@@ -1,10 +1,8 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
 /* kd_lbake.inc (included by kd_engine.c) -- Standalone LoRA / LoHa / LoKr / DoRA baker for Metheus-D.
  *
- * Zero libcdsprpc dependency; compiled directly into libkdengine.so.
  * Supports:
- *   - Anima blocks (10 HMX matrices/block + final.f16) — byte-for-byte identical to kengine's lbake.inc
- *     for FP16, Q8, and Q4 base weights (returns -5 on unsupported i8 format).
+ *   - Anima blocks (10 HMX matrices/block + final.f16) for FP16, Q8, and Q4 base weights (returns -5 on unsupported i8 format).
  *   - FLUX.2 Klein blocks (double: 2 streams x 9 HMX matrices, single: 1 stream x 9 HMX matrices,
  *     with Q/K head permutation, 3-chunk K-split down, and exact joint single-block o|d DoRA).
  *   - Multiple LoRAs in LoraSet order, positive/negative strengths, hardlink/symlink for untouched blocks.
@@ -26,7 +24,7 @@
 
 static _Atomic int g_kd_bake_done = 0;
 
-/* ---------------- HMX Q8 / Q4 Dequant & Quant (exact parity with kengine.c) ---------------- */
+/* ---------------- HMX Q8 / Q4 Dequant & Quant ---------------- */
 static void kd_deq_mat(const uint8_t *src, __fp16 *dst, size_t n, int fmt) {
     const __fp16 *sc = (const __fp16 *)(src + (fmt == 1 ? n : n / 2));
     for (size_t b = 0; b < n / 1024; b++) {
@@ -122,7 +120,7 @@ static int kd_write_block16(const char *dir, const char *name, const __fp16 *w, 
     return r == 0 ? 0 : -2;
 }
 
-/* ---------------- Patch & Matrix Primitives (exact parity with lbake.inc) ---------------- */
+/* ---------------- Patch & Matrix Primitives ---------------- */
 typedef struct {
     float *a, *b;
     int R;
@@ -442,7 +440,7 @@ static int kd_ends_with(const char *s, const char *suf) {
     return ls >= lf && strcmp(s + ls - lf, suf) == 0;
 }
 
-/* Verify that a LoRA folder is readable and contains no unsupported adapter types (never silently ignore!). */
+/* Verify that a LoRA folder is readable and contains no unsupported adapter types. */
 static int kd_validate_lora_dir(const char *dir) {
     DIR *dp = opendir(dir);
     if (!dp) { LOGE("lbake cannot open LoRA dir: %s", dir); return -4; }
@@ -528,7 +526,7 @@ static int kd_write_format_txt(const char *out, int fmt) {
     return kd_write_file_atomic(p, txt, strlen(txt)) == 0 ? 0 : -2;
 }
 
-/* ---------------- 1. Anima Block Baker (exact parity with lbake.inc) ---------------- */
+/* ---------------- 1. Anima Block Baker ---------------- */
 static int kd_anima_bake_set(const char *base, const char *set, const char *out, int nb) {
     enum { AD = 2048, ACD = 1024, AF = 8192 };
     static const char *const LKEY[10] = { "sa_q", "sa_k", "sa_v", "sa_o", "ca_q", "ca_k", "ca_v", "ca_o", "mlp1", "mlp2" };

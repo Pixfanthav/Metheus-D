@@ -95,12 +95,13 @@ static void kd_vd_gemm_tile(
 typedef struct {
     const float *in, *W, *bias;
     float *out;
-    int sh, sw, oh, ow, ci, co_out, co_stride, kz, up2, add, r0, r1;
+    int sh, sw, oh, ow, ci, co_out, co_stride, kz, up2, add, r0, r1;   /* up2: 1 the input doubled first, 2 every second pixel (the odd ones) kept */
 } KdVdConvJob;
 
 static void *kd_vd_conv_worker(void *a_) {
     const KdVdConvJob *j = (const KdVdConvJob *)a_;
     const int ci = j->ci, K = j->kz == 3 ? 9 * ci : ci;
+    const int lh = j->up2 == 2 ? j->sh : j->oh, lw = j->up2 == 2 ? j->sw : j->ow;
     enum { BS = 16 };
     float *im2col = j->kz == 3 ? malloc((size_t)BS * K * 4) : NULL;
     for (int r = j->r0; r < j->r1; r++) {
@@ -116,15 +117,15 @@ static void *kd_vd_conv_worker(void *a_) {
                 int c = c0 + p;
                 float *dst_row = im2col + (size_t)p * K;
                 for (int dy = -1; dy <= 1; dy++) {
-                    int ny = r + dy;
+                    int ny = (j->up2 == 2 ? 2 * r + 1 : r) + dy;
                     for (int dx = -1; dx <= 1; dx++) {
-                        int nx = c + dx;
+                        int nx = (j->up2 == 2 ? 2 * c + 1 : c) + dx;
                         float *seg = dst_row + (size_t)(3 * (dy + 1) + (dx + 1)) * ci;
-                        if (ny < 0 || ny >= j->oh || nx < 0 || nx >= j->ow) {
+                        if (ny < 0 || ny >= lh || nx < 0 || nx >= lw) {
                             memset(seg, 0, (size_t)ci * 4);
                         } else {
-                            int sy = j->up2 ? (ny >> 1) : ny;
-                            int sx = j->up2 ? (nx >> 1) : nx;
+                            int sy = j->up2 == 1 ? (ny >> 1) : ny;
+                            int sx = j->up2 == 1 ? (nx >> 1) : nx;
                             memcpy(seg, j->in + ((size_t)sy * j->sw + sx) * ci, (size_t)ci * 4);
                         }
                     }
@@ -154,7 +155,7 @@ static void kd_vd_conv_ex(KdVdec *d, const float *in, float *out, int ci, int co
     }
 
     const int sh = d->h, sw = d->w_px;
-    const int oh = up2 ? 2 * sh : sh, ow = up2 ? 2 * sw : sw;
+    const int oh = up2 == 1 ? 2 * sh : up2 == 2 ? sh / 2 : sh, ow = up2 == 1 ? 2 * sw : up2 == 2 ? sw / 2 : sw;
     const int co_stride = co_out;
 
     pthread_t th[KD_VD_NT];

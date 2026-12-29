@@ -5,6 +5,7 @@
 #ifndef KD_WFMT_H
 #define KD_WFMT_H
 
+#include <arm_neon.h>
 #include <math.h>
 #include <pthread.h>
 #include <stdint.h>
@@ -52,27 +53,31 @@ static const float KD_I8_RS32[32] = {
     -1.f, -1.f, -1.f,  1.f,  1.f,  1.f, -1.f,  1.f,
 };
 
+/* One group of 64 rows of an fp16 matrix [N, K], K / 32 tiles a 32 rows, into row-major fp16 [64, K]: a tile holds 16 lines of 32 pairs, pair c of line p being
+ * values 2 p and 2 p + 1 of row c */
+static void kd_untile_group(const uint8_t *raw, uint16_t *dst, int K) {
+    const int kb = K / 32;
+    for (int h = 0; h < 2; h++) for (int kt = 0; kt < kb; kt++) {
+        const uint32_t *s = (const uint32_t *)raw + (size_t)(h * kb + kt) * 512;
+        uint16_t *d = dst + (size_t)h * 32 * K + kt * 32;
+        for (int c = 0; c < 32; c += 4) for (int p = 0; p < 16; p += 4) {
+            const uint32x4_t a = vld1q_u32(s + p * 32 + c), b = vld1q_u32(s + (p + 1) * 32 + c), e = vld1q_u32(s + (p + 2) * 32 + c), f = vld1q_u32(s + (p + 3) * 32 + c);
+            const uint32x4_t ab0 = vtrn1q_u32(a, b), ab1 = vtrn2q_u32(a, b), ef0 = vtrn1q_u32(e, f), ef1 = vtrn2q_u32(e, f);
+            uint16_t *o = d + (size_t)c * K + p * 2;
+            vst1q_u16(o, vreinterpretq_u16_u64(vtrn1q_u64(vreinterpretq_u64_u32(ab0), vreinterpretq_u64_u32(ef0))));
+            vst1q_u16(o + K, vreinterpretq_u16_u64(vtrn1q_u64(vreinterpretq_u64_u32(ab1), vreinterpretq_u64_u32(ef1))));
+            vst1q_u16(o + 2 * (size_t)K, vreinterpretq_u16_u64(vtrn2q_u64(vreinterpretq_u64_u32(ab0), vreinterpretq_u64_u32(ef0))));
+            vst1q_u16(o + 3 * (size_t)K, vreinterpretq_u16_u64(vtrn2q_u64(vreinterpretq_u64_u32(ab1), vreinterpretq_u64_u32(ef1))));
+        }
+    }
+}
+
 /* Unpack 64-row group g (rows [g*64 .. g*64+63]) of a [N, K] matrix into row-major fp16 [64, K]. */
 static void kd_unpack_group_f16(const uint8_t *raw, uint16_t *dst64, int N, int K, int g, int fmt) {
     const int kb = K / 32;
     const size_t total = (size_t)N * K;
     if (fmt == 0) {
-        const uint16_t *src = (const uint16_t *)raw;
-        for (int h = 0; h < 2; h++) {
-            const uint16_t *base = src + (size_t)(g * 2 + h) * kb * 1024;
-            for (int c = 0; c < 32; c++) {
-                uint16_t *row = dst64 + (size_t)(h * 32 + c) * K;
-                const uint16_t *sc = base + 2 * c;
-                for (int kt = 0; kt < kb; kt++) {
-                    const uint16_t *blk = sc + (size_t)kt * 1024;
-                    uint16_t *r = row + kt * 32;
-                    for (int kk = 0; kk < 32; kk += 2) {
-                        r[kk]     = blk[32 * kk];
-                        r[kk + 1] = blk[32 * kk + 1];
-                    }
-                }
-            }
-        }
+        kd_untile_group(raw + (size_t)g * kb * 4096, dst64, K);
     } else if (fmt == 1) {
         const int8_t *qsrc = (const int8_t *)raw;
         const uint16_t *scales = (const uint16_t *)(raw + total);

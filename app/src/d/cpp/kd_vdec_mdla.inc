@@ -11,6 +11,13 @@
  *   - g1 (up0+up1): [1,  H,  W, 384] -> [1, 4H, 4W, 192]  (up0 + u1 res x3, up1 + u2 res x3)
  *   - g2 (up2+out): [1, 4H, 4W, 192] -> [1, 8H, 8W,   3]  (up2 + u3 res x3, norm_out, conv_out)
  *
+ * qw=2 is the 32-channel VAE's encoder (fvenc.w, fvenc.prm; RGB [3, 8H, 8W] -> the latent's mean [32, H, W]) on the same machinery:
+ *   - g0: [1, 8H, 8W,  32] -> [1, 4H, 4W, 128]  (conv_in, level 0, stride 2)
+ *   - g1: [1, 4H, 4W, 128] -> [1,  H,  W, 512]  (levels 1 and 2, a stride 2 after each)
+ *   - g2: [1,  H,  W, 512] -> [1,  H,  W,  32]  (level 3, mid res+attn+res, norm_out, conv_out, quant_conv)
+ * A set of graphs, 1024 x 1024 or 1344 x 1344, takes every picture up to that size: it lies at the top left, and masks (inputs, one a level) keep
+ * the rest out of the norms' means, the convolutions and the attention, so that the latent is the picture's own.
+ *
  * All ops are standard NNAPI FP16 ops with zero SLICE and zero asymmetric CONCAT.
  * Peak AHWB memory is ~38 MB at 72x72 tiles (< 150 MB target), and kd_vdec_mdla_drop() is called
  * when DiT opens so VAE and DiT allocations never overlap.
@@ -73,6 +80,12 @@ typedef struct {
     uint32_t c_gn_pre96;  /* 0.125f for GroupNorm32 variance pre-scale at u3/norm_out (c == 96, peak |x| ~300+) */
     uint32_t c_gn_eps;    /* 1e-4f  (> FP16 min normal 6.1e-5f, FTZ-safe) */
     uint32_t ax_d2;
+    int enc;              /* the encoder: its own GroupNorm pre-scales */
+    uint32_t mk[4], mk_n;   /* the encoder's masks [1, h, w, 1], 1 in the picture; at mk_h rows each */
+    int mk_h[4];
+    uint32_t mk_r;          /* [1,1,1,1] the canvas over the picture: a mean over the canvas times this is the picture's */
+    uint32_t mk_a;          /* [1,1,h w] added to the attention's scores: 0 in the picture, far below outside */
+    uint32_t c_gn_lo, c_gn_hi;   /* 2.0f up to 256 channels, 0.5f for 512 */
     int gn_flat;          /* GroupNorm without the [H,W,32,gs] reshape of the whole tensor (vd_gn_flat) */
 } VdBuilder;
 
@@ -101,6 +114,11 @@ static void vd_b_init(VdBuilder *b, NeuronAPI *api, VdPool *pool) {
     b->c_gn_eps  = mb_const_f16_s(&b->mb, 1e-4f, 4);
 }
 
+static uint32_t vd_gn_pre(const VdBuilder *b, int c) {
+    if (b->enc) return c <= 256 ? b->c_gn_lo : b->c_gn_hi;
+    return c <= 96 ? b->c_gn_pre96 : b->c_gn_pre;
+}
+
 static uint32_t vd_f16_4d(VdBuilder *b, uint32_t d0, uint32_t d1, uint32_t d2, uint32_t d3) {
     uint32_t d[4] = { d0, d1, d2, d3 };
     return mb_t(&b->mb, ANEURALNETWORKS_TENSOR_FLOAT16, 4, d);
@@ -127,12 +145,13 @@ static uint32_t vd_bin4(VdBuilder *b, int32_t op, uint32_t a, uint32_t c, uint32
     return y;
 }
 
-static int g_vd_gn_flat = 0;   /* set per decode, under g_vdec_mtx (KD_VAE_GN: 1 flat, the default; 0 reshaped, slower and less exact on MT6991, kills MT6993's compiler) */
+static int g_vd_gn_flat = 0;   /* set per decode, under g_vdec_mtx (KD_VAE_GN: 1 flat, the default; 0 reshaped) */
 
 /* ---------------- Layer Builders (when b == NULL, strictly advance rd->w and rd->p) ---------------- */
-static uint32_t vd_conv_ex(
+/* down: stride 2, padded below and right only */
+static uint32_t vd_conv_st(
     VdBuilder *b, VdReader *rd, uint32_t x, int h, int w,
-    int ci, int co, int kz, int co_out, float w_scale
+    int ci, int co, int kz, int co_out, float w_scale, int down
 ) {
     const int K = (kz == 3) ? 9 * ci : ci;
     const int cp = kd_vd_cp(co);
@@ -174,15 +193,30 @@ static uint32_t vd_conv_ex(
     uint32_t tw = vd_const_f16(b, 4, wd, w_dst, n_we);
     uint32_t tb = vd_const_f16(b, 1, bd, b_dst, (size_t)co_out);
     uint32_t pad = (kz == 3) ? b->i1 : b->i0;
-    uint32_t y = vd_f16_4d(b, 1, (uint32_t)h, (uint32_t)w, (uint32_t)co_out);
-    uint32_t ins[10] = { x, tw, tb, pad, pad, pad, pad, b->i1, b->i1, b->act_none };
+    uint32_t y = vd_f16_4d(b, 1, (uint32_t)(down ? h / 2 : h), (uint32_t)(down ? w / 2 : w), (uint32_t)co_out);
+    uint32_t p0 = down ? b->i0 : pad, st = down ? b->i2 : b->i1;
+    uint32_t ins[10] = { x, tw, tb, p0, pad, p0, pad, st, st, b->act_none };
     uint32_t outs[1] = { y };
     vd_op(b, ANEURALNETWORKS_CONV_2D, 10, ins, 1, outs);
     return y;
 }
 
+static uint32_t vd_conv_ex(
+    VdBuilder *b, VdReader *rd, uint32_t x, int h, int w,
+    int ci, int co, int kz, int co_out, float w_scale
+) {
+    return vd_conv_st(b, rd, x, h, w, ci, co, kz, co_out, w_scale, 0);
+}
+
 static inline uint32_t vd_conv(VdBuilder *b, VdReader *rd, uint32_t x, int h, int w, int ci, int co, int kz) {
     return vd_conv_ex(b, rd, x, h, w, ci, co, kz, co, 1.0f);
+}
+
+static uint32_t vd_mask(VdBuilder *b, uint32_t x, int h, int w, int c) {
+    if (!b || !b->mk_n) return x;
+    for (uint32_t i = 0; i < b->mk_n; i++) if (b->mk_h[i] == h) return vd_bin4(b, ANEURALNETWORKS_MUL, x, b->mk[i], 1, (uint32_t)h, (uint32_t)w, (uint32_t)c);
+    b->mb.err = -14;
+    return x;
 }
 
 static uint32_t vd_silu4(VdBuilder *b, uint32_t x, uint32_t h, uint32_t w, uint32_t c) {
@@ -204,6 +238,7 @@ static uint32_t vd_group_mean(VdBuilder *b, uint32_t x, uint32_t h, uint32_t c, 
     { uint32_t ins[2] = { m, t_sg }, outs[1] = { g }; vd_op(b, ANEURALNETWORKS_RESHAPE, 2, ins, 1, outs); }
     uint32_t gm = vd_f16_4d(b, 1, 1, G, 1);
     { uint32_t ins[3] = { g, b->ax_d3, b->i1 }, outs[1] = { gm }; vd_op(b, ANEURALNETWORKS_MEAN, 3, ins, 1, outs); }
+    if (b->mk_n) gm = vd_bin4(b, ANEURALNETWORKS_MUL, gm, b->mk_r, 1, 1, G, 1);
     if (add) {   /* the variance: 1/sqrt(v + eps) while it is still one value a group */
         uint32_t ve = vd_bin4(b, ANEURALNETWORKS_ADD, gm, add, 1, 1, G, 1);
         gm = vd_f16_4d(b, 1, 1, G, 1);
@@ -254,7 +289,7 @@ static uint32_t vd_norm(VdBuilder *b, VdReader *rd, uint32_t x, int h, int w, in
     uint32_t tg = vd_const_f16(b, 4, gd, g_dst, (size_t)c);
     uint32_t tb = vd_const_f16(b, 4, gd, b_dst, (size_t)c);
 
-    if (b->gn_flat) {   /* the same GroupNorm; MT6993's compiler runs out of memory on the reshaped form below */
+    if (b->gn_flat) {   /* the same GroupNorm as the reshaped form below */
         uint16_t *o_dst = (uint16_t *)vd_pool_alloc(b->pool, (size_t)c * 2);
         if (!o_dst) { b->mb.err = -12; return 0; }
         for (int k = 0; k < c; k++) o_dst[k] = f2h(1.0f);
@@ -262,9 +297,10 @@ static uint32_t vd_norm(VdBuilder *b, VdReader *rd, uint32_t x, int h, int w, in
         uint32_t ones = vd_const_f16(b, 4, od, o_dst, (size_t)c);
         int32_t sg[4] = { 1, 1, (int32_t)G, (int32_t)gs }, sc[4] = { 1, 1, 1, c };
         uint32_t t_sg = mb_i32_1d(&b->mb, sg, 4), t_sc = mb_i32_1d(&b->mb, sc, 4);
-        uint32_t xp = vd_bin4(b, ANEURALNETWORKS_MUL, x, (c <= 96) ? b->c_gn_pre96 : b->c_gn_pre, 1, uh, uw, uc);
+        uint32_t xp = vd_bin4(b, ANEURALNETWORKS_MUL, x, vd_gn_pre(b, c), 1, uh, uw, uc);
+        xp = vd_mask(b, xp, h, w, c);
         uint32_t mu = vd_group_mean(b, xp, uh, uc, t_sg, t_sc, ones, 0);
-        uint32_t xc = vd_bin4(b, ANEURALNETWORKS_SUB, xp, mu, 1, uh, uw, uc);
+        uint32_t xc = vd_mask(b, vd_bin4(b, ANEURALNETWORKS_SUB, xp, mu, 1, uh, uw, uc), h, w, c);
         uint32_t x2 = vd_bin4(b, ANEURALNETWORKS_MUL, xc, xc, 1, uh, uw, uc);
         uint32_t iv = vd_group_mean(b, x2, uh, uc, t_sg, t_sc, ones, b->c_gn_eps);
         uint32_t xn = vd_bin4(b, ANEURALNETWORKS_MUL, xc, iv, 1, uh, uw, uc);
@@ -280,7 +316,7 @@ static uint32_t vd_norm(VdBuilder *b, VdReader *rd, uint32_t x, int h, int w, in
 
     uint32_t xr = vd_f16_4d(b, uh, uw, G, gs);
     { uint32_t ins[2] = { x, t_shg }, outs[1] = { xr }; vd_op(b, ANEURALNETWORKS_RESHAPE, 2, ins, 1, outs); }
-    uint32_t gn_pre = (c <= 96) ? b->c_gn_pre96 : b->c_gn_pre;
+    uint32_t gn_pre = vd_gn_pre(b, c);
     uint32_t xs = vd_bin4(b, ANEURALNETWORKS_MUL, xr, gn_pre, uh, uw, G, gs);
 
     /* 3-step hierarchical MEAN (axis 3 -> axis 1 -> axis 0) keeps every reduction <= max(H, W) and avoids FP16 sum loss */
@@ -314,9 +350,9 @@ static uint32_t vd_norm(VdBuilder *b, VdReader *rd, uint32_t x, int h, int w, in
 }
 
 static uint32_t vd_res(VdBuilder *b, VdReader *rd, uint32_t x, int h, int w, int ci, int co, int qw) {
-    uint32_t n1 = vd_norm(b, rd, x, h, w, ci, qw, 1);
+    uint32_t n1 = vd_mask(b, vd_norm(b, rd, x, h, w, ci, qw, 1), h, w, ci);
     uint32_t c1 = vd_conv(b, rd, n1, h, w, ci, co, 3);
-    uint32_t n2 = vd_norm(b, rd, c1, h, w, co, qw, 1);
+    uint32_t n2 = vd_mask(b, vd_norm(b, rd, c1, h, w, co, qw, 1), h, w, co);
     uint32_t c2 = vd_conv(b, rd, n2, h, w, co, co, 3);
     uint32_t sc = (ci == co) ? x : vd_conv(b, rd, x, h, w, ci, co, 1);
     if (!b) return 0;
@@ -364,6 +400,7 @@ static uint32_t vd_attn(VdBuilder *b, VdReader *rd, uint32_t x, int h, int w, in
         if (nq <= 1) {
             uint32_t sc = mb_f16_3d(&b->mb, 1, M, M);
             { uint32_t ins[4] = { q, k, b->f0, b->t1 }, outs[1] = { sc }; vd_op(b, ANEURALNETWORKS_BATCH_MATMUL, 4, ins, 1, outs); }
+            if (b->mk_n) { uint32_t sm = mb_f16_3d(&b->mb, 1, M, M), ins[3] = { sc, b->mk_a, b->act_none }, outs[1] = { sm }; vd_op(b, ANEURALNETWORKS_ADD, 3, ins, 1, outs); sc = sm; }
             uint32_t pr = mb_f16_3d(&b->mb, 1, M, M);
             { uint32_t ins[3] = { sc, b->beta1, b->ax_neg1 }, outs[1] = { pr }; vd_op(b, ANEURALNETWORKS_SOFTMAX, 3, ins, 1, outs); }
             o3 = mb_f16_3d(&b->mb, 1, M, uc);
@@ -377,6 +414,7 @@ static uint32_t vd_attn(VdBuilder *b, VdReader *rd, uint32_t x, int h, int w, in
             for (int c = 0; c < nq; c++) {
                 uint32_t sc = mb_f16_3d(&b->mb, 1, ql, M);
                 { uint32_t ins[4] = { qp[c], k, b->f0, b->t1 }, outs[1] = { sc }; vd_op(b, ANEURALNETWORKS_BATCH_MATMUL, 4, ins, 1, outs); }
+                if (b->mk_n) { uint32_t sm = mb_f16_3d(&b->mb, 1, ql, M), ins[3] = { sc, b->mk_a, b->act_none }, outs[1] = { sm }; vd_op(b, ANEURALNETWORKS_ADD, 3, ins, 1, outs); sc = sm; }
                 uint32_t pr = mb_f16_3d(&b->mb, 1, ql, M);
                 { uint32_t ins[3] = { sc, b->beta1, b->ax_neg1 }, outs[1] = { pr }; vd_op(b, ANEURALNETWORKS_SOFTMAX, 3, ins, 1, outs); }
                 op[c] = mb_f16_3d(&b->mb, 1, ql, uc);
@@ -470,6 +508,33 @@ static uint32_t vd_walk_stage2(VdBuilder *b, VdReader *rd, uint32_t x, int H, in
     return x;
 }
 
+/* The encoder's three stages: x at the stage's own input size */
+static uint32_t vd_walk_enc(VdBuilder *b, VdReader *rd, uint32_t x, int H, int W, int stage, uint32_t l1_kb) {
+    if (stage == 0) {
+        const int h = 8 * H, w = 8 * W;
+        x = vd_conv(b, rd, x, h, w, 32, 128, 3);
+        x = vd_res(b, rd, x, h, w, 128, 128, 0);
+        x = vd_res(b, rd, x, h, w, 128, 128, 0);
+        return vd_conv_st(b, rd, vd_mask(b, x, h, w, 128), h, w, 128, 128, 3, 128, 1.0f, 1);
+    }
+    if (stage == 1) {
+        x = vd_res(b, rd, x, 4 * H, 4 * W, 128, 256, 0);
+        x = vd_res(b, rd, x, 4 * H, 4 * W, 256, 256, 0);
+        x = vd_conv_st(b, rd, vd_mask(b, x, 4 * H, 4 * W, 256), 4 * H, 4 * W, 256, 256, 3, 256, 1.0f, 1);
+        x = vd_res(b, rd, x, 2 * H, 2 * W, 256, 512, 0);
+        x = vd_res(b, rd, x, 2 * H, 2 * W, 512, 512, 0);
+        return vd_conv_st(b, rd, vd_mask(b, x, 2 * H, 2 * W, 512), 2 * H, 2 * W, 512, 512, 3, 512, 1.0f, 1);
+    }
+    x = vd_res(b, rd, x, H, W, 512, 512, 0);
+    x = vd_res(b, rd, x, H, W, 512, 512, 0);
+    x = vd_res(b, rd, x, H, W, 512, 512, 0);
+    x = vd_attn(b, rd, x, H, W, 512, 0, l1_kb);
+    x = vd_res(b, rd, x, H, W, 512, 512, 0);
+    x = vd_mask(b, vd_norm(b, rd, x, H, W, 512, 0, 1), H, W, 512);
+    x = vd_conv(b, rd, x, H, W, 512, 64, 3);
+    return vd_conv_ex(b, rd, x, H, W, 64, 64, 1, 32, 1.0f);
+}
+
 static int vd_build_stage_model(
     NeuronAPI *api, const uint8_t *wbuf, size_t wsz, const float *pbuf, size_t psz,
     int H, int W, int qw, int stage, uint32_t l1_kb,
@@ -480,8 +545,29 @@ static int vd_build_stage_model(
     vd_b_init(&b, api, out_pool);
     b.gn_flat = g_vd_gn_flat;
 
-    uint32_t t_in = 0, t_out = 0;
-    if (stage == 0) {
+    uint32_t t_in = 0, t_out = 0, ins[4], n_in = 1;
+    if (qw == 2) {
+        b.enc = 1;
+        b.c_gn_lo = mb_const_f16_s(&b.mb, 2.0f, 4);
+        b.c_gn_hi = mb_const_f16_s(&b.mb, 0.5f, 4);
+        static const int MUL[3] = { 8, 4, 1 }, CI[3] = { 32, 128, 512 };
+        for (int s = 0; s < 3; s++) {
+            if (s == stage) {
+                t_in = vd_f16_4d(&b, 1, (uint32_t)(MUL[s] * H), (uint32_t)(MUL[s] * W), (uint32_t)CI[s]);
+                const int lv[2] = { MUL[s], 2 };
+                for (int k = 0; k < (s == 1 ? 2 : 1); k++) {
+                    b.mk_h[k] = lv[k] * H;
+                    b.mk[k] = vd_f16_4d(&b, 1, (uint32_t)(lv[k] * H), (uint32_t)(lv[k] * W), 1);
+                    b.mk_n++;
+                    ins[n_in++] = b.mk[k];
+                }
+                ins[n_in++] = b.mk_r = vd_f16_4d(&b, 1, 1, 1, 1);
+                if (s == 2) ins[n_in++] = b.mk_a = mb_f16_3d(&b.mb, 1, 1, (uint32_t)(H * W));
+            }
+            const uint32_t o = vd_walk_enc(s == stage ? &b : NULL, &rd, t_in, H, W, s, l1_kb);
+            if (s == stage) t_out = o;
+        }
+    } else if (stage == 0) {
         t_in = vd_f16_4d(&b, 1, (uint32_t)H, (uint32_t)W, 32);
         t_out = vd_walk_stage0(&b, &rd, t_in, H, W, qw, l1_kb);
         vd_walk_stage1(NULL, &rd, 0, H, W, qw);
@@ -507,8 +593,9 @@ static int vd_build_stage_model(
         return -10;
     }
 
-    uint32_t ins[1] = { t_in }, outs[1] = { t_out };
-    if (!b.mb.err) b.mb.err = api->Model_identifyInputsAndOutputs(b.mb.mdl, 1, ins, 1, outs);
+    uint32_t outs[1] = { t_out };
+    ins[0] = t_in;
+    if (!b.mb.err) b.mb.err = api->Model_identifyInputsAndOutputs(b.mb.mdl, n_in, ins, 1, outs);
     int r = b.mb.err ? b.mb.err : api->Model_finish(b.mb.mdl);
     if (r) {
         if (b.mb.mdl) api->Model_free(b.mb.mdl);
@@ -577,7 +664,8 @@ static uint64_t vd_weight_hash(const char *wp, size_t wsz, const char *pp, size_
 }
 
 /* ---------------- Persistent Single-Slot MDLA State (freed on DiT open via kd_vdec_mdla_drop) ---------------- */
-#define KD_VDEC_CACHE_VER 1
+#define KD_VDEC_CACHE_VER 2
+#define KD_VDEC_CACHE_END "_v2.bin"
 
 typedef struct {
     int api_ready;
@@ -605,12 +693,14 @@ typedef struct {
     AhwbMem mid_mem;  /* [1,  H,  W, 384] */
     AhwbMem up1_mem;  /* [1, 4H, 4W, 192] */
     AhwbMem out_mem;  /* [1, 8H, 8W,   3] */
+    AhwbMem msk[6];   /* the encoder's masks at 8, 4, 2 and 1 times H x W, the ratio, the attention's */
 } KdVdecMdla;
 
 static pthread_mutex_t g_vdec_mtx = PTHREAD_MUTEX_INITIALIZER;
 static KdVdecMdla g_vd;
-static _Atomic int g_vdec_mdla_disabled = 0;
-static char g_vdec_disable_reason[128] = "";
+static _Atomic int g_vdec_mdla_disabled[2];          /* [0] the decoders, [1] the encoder: one failing leaves the other on */
+static char g_vdec_disable_reason[2][128];
+static int g_vd_enc;                                  /* which of the two is running, under g_vdec_mtx */
 
 static void vd_pending_free_locked(void) {
     for (int s = 0; s < 3; s++) {
@@ -635,6 +725,7 @@ static void vd_state_free_locked(void) {
         ahwb_free(&g_vd.api, &g_vd.mid_mem);
         ahwb_free(&g_vd.api, &g_vd.up1_mem);
         ahwb_free(&g_vd.api, &g_vd.out_mem);
+        for (int k = 0; k < 6; k++) ahwb_free(&g_vd.api, &g_vd.msk[k]);
     }
     g_vd.loaded = 0;
     g_vd.dir[0] = '\0';
@@ -642,12 +733,16 @@ static void vd_state_free_locked(void) {
     g_vd.whash = 0;
 }
 
+static const char *vd_tag(int qw) {
+    return qw == 2 ? (g_vd_gn_flat ? "fluxencm" : "fluxenc") : qw ? "qwen" : g_vd_gn_flat ? "flux2f" : "flux2";
+}
+
 static void vd_format_cache_path(
     char *out, size_t out_sz, const char *dir, int qw, int stage,
     const char *mdla_tag, uint32_t l1_kb, int opt_level, int H, int W, uint64_t whash
 ) {
     snprintf(out, out_sz, "%s/kd_vdec_%s_g%d_%s_l1%u_o%d_%dx%d_%016llx_v%d.bin",
-             dir, qw ? "qwen" : g_vd_gn_flat ? "flux2f" : "flux2", stage, mdla_tag, l1_kb, opt_level,
+             dir, vd_tag(qw), stage, mdla_tag, l1_kb, opt_level,
              H, W, (unsigned long long)whash, KD_VDEC_CACHE_VER);
 }
 
@@ -656,7 +751,7 @@ static void vd_format_bad_path(
     const NeuronAPI *api, uint32_t l1_kb, int opt_level, int H, int W, uint64_t whash
 ) {
     snprintf(out, out_sz, "%s/kd_vdec_%s_%s_nv%u.%u.%u_l1%u_o%d_%dx%d_%016llx_v%d.bad",
-             dir, qw ? "qwen" : g_vd_gn_flat ? "flux2f" : "flux2", api->mdla_tag,
+             dir, vd_tag(qw), api->mdla_tag,
              (unsigned)api->version.major, (unsigned)api->version.minor, (unsigned)api->version.patch,
              l1_kb, opt_level, H, W, (unsigned long long)whash, KD_VDEC_CACHE_VER);
 }
@@ -731,8 +826,8 @@ static void kd_vdec_mdla_drop(void) {
 
 static void vd_mark_disabled_locked(const char *reason) {
     vd_state_free_locked();
-    snprintf(g_vdec_disable_reason, sizeof(g_vdec_disable_reason), "%s", reason ? reason : "error");
-    atomic_store(&g_vdec_mdla_disabled, 1);
+    snprintf(g_vdec_disable_reason[g_vd_enc], sizeof(g_vdec_disable_reason[0]), "%s", reason ? reason : "error");
+    atomic_store(&g_vdec_mdla_disabled[g_vd_enc], 1);
 }
 
 /* Compile or restore one stage graph; frees unpacked weight pool immediately via cache restore when supported.
@@ -839,7 +934,8 @@ static int vd_prepare_stage_locked(
         snprintf(ostr, sizeof(ostr), "--opt %d", opt_level);
         g_vd.api.Compilation_setOptimizationString(cmp, ostr);
     }
-    if (!r) r = g_vd.api.Compilation_finish(cmp);
+    if (!r && g_vd.api.Compilation_setOptimizationHint && kd_vdec_read_knob(g_vd.dir, "KD_CORES", kd_parts_known(&g_vd.api))) g_vd.api.Compilation_setOptimizationHint(cmp, 1);      /* one run over the NPU's cores */
+    if (!r) r = kd_finish(&g_vd.api, cmp);
     if (r) {
         if (cmp) g_vd.api.Compilation_free(cmp);
         g_vd.api.Model_free(mdl);
@@ -893,12 +989,14 @@ static int vd_prepare_stage_locked(
     return 0;
 }
 
-static int vd_run_stage(NeuronAPI *api, NeuronCompilation *cmp, const AhwbMem *in_m, const AhwbMem *out_m) {
+/* more: the inputs after the first, up to a NULL (NULL: none) */
+static int vd_run_stage(NeuronAPI *api, NeuronCompilation *cmp, const AhwbMem *in_m, const AhwbMem *const *more, const AhwbMem *out_m) {
     NeuronExecution *exe = NULL;
     int r = api->Execution_create(cmp, &exe);
     if (!r && api->Execution_setBoostHint) api->Execution_setBoostHint(exe, 100);
     if (!r && api->Execution_setPreference) api->Execution_setPreference(exe, ANEURALNETWORKS_PREFER_SUSTAINED_SPEED);
     if (!r) r = api->Execution_setInputFromMemory(exe, 0, NULL, in_m->mem, 0, in_m->bytes);
+    for (int k = 0; !r && more && more[k]; k++) r = api->Execution_setInputFromMemory(exe, k + 1, NULL, more[k]->mem, 0, more[k]->bytes);
     if (!r) r = api->Execution_setOutputFromMemory(exe, 0, NULL, out_m->mem, 0, out_m->bytes);
     if (!r) r = api->Execution_compute(exe);
     if (exe) api->Execution_free(exe);
@@ -925,9 +1023,37 @@ static void vd_diag_buf(const char *tag, AhwbMem *m, size_t n_elems, int *out_na
     if (out_nan) *out_nan = bad;
 }
 
-/* Try decoding one tile on MDLA. Returns 0 on success; non-zero with reason_out populated -> caller falls back to CPU. */
+static size_t vd_mask_len(int k, int H, int W) { static const int M[4] = { 8, 4, 2, 1 }; return k < 4 ? (size_t)(M[k] * H) * (size_t)(M[k] * W) : k == 4 ? 1u : (size_t)H * (size_t)W; }
+static int vd_masks_alloc(int H, int W) {
+    for (int k = 0; k < 6; k++) if (ahwb_alloc(&g_vd.api, g_vd.createAHWB, &g_vd.msk[k], vd_mask_len(k, H, W) * 2u) != 0) return -1;
+    return 0;
+}
+/* the masks for a picture of ph x pw latent cells on the canvas of H x W */
+static int vd_masks_set(int H, int W, int ph, int pw) {
+    static const int M[4] = { 8, 4, 2, 1 };
+    for (int k = 0; k < 6; k++) {
+        void *p = NULL;
+        if (AHardwareBuffer_lock(g_vd.msk[k].buf, AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN, -1, NULL, &p) != 0 || !p) return -1;
+        uint16_t *o = (uint16_t *)p;
+        const int m = k < 4 ? M[k] : 1, h = m * H, w = m * W;
+        const uint16_t in = k == 5 ? 0 : f2h(1.0f), off = k == 5 ? f2h(-1e4f) : 0;
+        if (k == 4) o[0] = f2h((float)(H * W) / (float)(ph * pw));
+        else for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) o[(size_t)y * (size_t)w + (size_t)x] = y < m * ph && x < m * pw ? in : off;
+        AHardwareBuffer_unlock(g_vd.msk[k].buf, NULL);
+    }
+    return 0;
+}
+
+/* how far a is from the reference b, |a - b| / |b| */
+static double vd_rel_err(const float *a, const float *b, size_t n) {
+    double d = 0.0, q = 0.0;
+    for (size_t i = 0; i < n; i++) { const double e = (double)a[i] - b[i]; d += e * e; q += (double)b[i] * b[i]; }
+    return sqrt(d / (q > 1e-12 ? q : 1e-12));
+}
+
+/* Try decoding one tile on MDLA (qw=2: z the RGB of ph x pw latent cells, H x W the canvas, the latent's mean into mean, px unused). Returns 0 on success; non-zero with reason_out populated -> caller falls back to CPU. */
 static int kd_vdec_mdla_try(
-    const char *dir, const float *z, int H, int W, int qw, uint32_t *px,
+    const char *dir, const float *z, int H, int W, int qw, uint32_t *px, float *mean, int ph, int pw,
     char *reason_out, size_t reason_sz
 ) {
     const double t_total0 = now_ms();
@@ -938,8 +1064,9 @@ static int kd_vdec_mdla_try(
     const int verify_on = kd_vdec_read_knob(dir, "KD_VAE_VERIFY", 1);
 
     char wp[640], pp[640];
-    snprintf(wp, sizeof(wp), "%s/vdec.w", dir);
-    snprintf(pp, sizeof(pp), "%s/vdec.prm", dir);
+    const int enc = qw == 2;
+    snprintf(wp, sizeof(wp), "%s/%s.w", dir, enc ? "fvenc" : "vdec");
+    snprintf(pp, sizeof(pp), "%s/%s.prm", dir, enc ? "fvenc" : "vdec");
     struct stat sw, sp;
     if (stat(wp, &sw) != 0 || stat(pp, &sp) != 0 || sw.st_size <= 0 || sp.st_size <= 0) {
         snprintf(reason_out, reason_sz, "missing_weights");
@@ -949,6 +1076,7 @@ static int kd_vdec_mdla_try(
     const uint64_t whash = vd_weight_hash(wp, wsz, pp, psz);
 
     pthread_mutex_lock(&g_vdec_mtx);
+    g_vd_enc = enc;
 
     /* Ensure NeuronAdapter is loaded */
     if (!g_vd.api_ready) {
@@ -976,13 +1104,14 @@ static int kd_vdec_mdla_try(
     }
 
     {
-        const int gf = !qw && kd_vdec_read_knob(dir, "KD_VAE_GN", 1) != 0;
-        if (gf != g_vd_gn_flat && !g_vd.qw) vd_state_free_locked();   /* the graphs kept were the other form's */
+        const int gf = qw != 1 && kd_vdec_read_knob(dir, "KD_VAE_GN", 1) != 0;
+        if (gf != g_vd_gn_flat && g_vd.qw != 1) vd_state_free_locked();   /* the graphs kept were the other form's */
         g_vd_gn_flat = gf;
     }
+    kd_forget_old(dir, "kd_vdec_", KD_VDEC_CACHE_END);
     char badpath[740], trypath[748];
     vd_format_bad_path(badpath, sizeof(badpath), dir, qw, &g_vd.api, g_vd.l1_kb, opt_clamped, H, W, whash);
-    snprintf(trypath, sizeof(trypath), "%s.try", badpath);   /* there only while the vendor's compiler runs: it can abort the whole app */
+    snprintf(trypath, sizeof(trypath), "%s.try", badpath);   /* there only while the graphs are compiled */
     if (verify_on != 0) {
         struct stat sb;
         if (stat(badpath, &sb) == 0) {
@@ -1004,8 +1133,7 @@ static int kd_vdec_mdla_try(
         const float *pbuf = NULL;
         hits = 0;
         int err = 0;
-        /* the app died twice in the middle of this compile (an abort inside the vendor's compiler cannot be caught): the CPU from now on.
-         * Once may have been the user closing the app. */
+        /* two compiles that never came to an end: the CPU from now on */
         struct stat st_try;
         const int tries = stat(trypath, &st_try) == 0 ? (int)st_try.st_size : 0;
         if (tries >= 2) {
@@ -1032,14 +1160,16 @@ static int kd_vdec_mdla_try(
         }
         g_vd.need_verify = (verify_on != 0 && hits < 3) ? 1 : 0;
 
-        const size_t b_in  = (size_t)H * (size_t)W * 32u * 2u;
-        const size_t b_mid = (size_t)H * (size_t)W * 384u * 2u;
-        const size_t b_up1 = (size_t)(4 * H) * (size_t)(4 * W) * 192u * 2u;
-        const size_t b_out = (size_t)(8 * H) * (size_t)(8 * W) * 3u * 2u;
+        const size_t hw = (size_t)H * (size_t)W;
+        const size_t b_in  = hw * (enc ? 64u : 1u) * 32u * 2u;
+        const size_t b_mid = hw * (enc ? 16u * 128u : 384u) * 2u;
+        const size_t b_up1 = hw * (enc ? 512u : 16u * 192u) * 2u;
+        const size_t b_out = hw * (enc ? 32u : 64u * 3u) * 2u;
         if (ahwb_alloc(&g_vd.api, g_vd.createAHWB, &g_vd.in_mem,  b_in)  != 0 ||
             ahwb_alloc(&g_vd.api, g_vd.createAHWB, &g_vd.mid_mem, b_mid) != 0 ||
             ahwb_alloc(&g_vd.api, g_vd.createAHWB, &g_vd.up1_mem, b_up1) != 0 ||
-            ahwb_alloc(&g_vd.api, g_vd.createAHWB, &g_vd.out_mem, b_out) != 0) {
+            ahwb_alloc(&g_vd.api, g_vd.createAHWB, &g_vd.out_mem, b_out) != 0 ||
+            (enc && vd_masks_alloc(H, W) != 0)) {
             snprintf(reason_out, reason_sz, "ahwb_alloc_fail");
             vd_mark_disabled_locked(reason_out);
             pthread_mutex_unlock(&g_vdec_mtx);
@@ -1061,23 +1191,32 @@ static int kd_vdec_mdla_try(
         return -4;
     }
     uint16_t *in_h = (uint16_t *)in_ptr;
-    const int cin = qw ? 16 : 32;
+    const int cin = enc ? 3 : qw ? 16 : 32;
+    const int IH = enc ? 8 * ph : H, IW = enc ? 8 * pw : W, OW = enc ? 8 * W : W;   /* the picture; the canvas's row */
+    if (enc && vd_masks_set(H, W, ph, pw) != 0) {
+        AHardwareBuffer_unlock(g_vd.in_mem.buf, NULL);
+        snprintf(reason_out, reason_sz, "ahwb_lock_mask");
+        vd_mark_disabled_locked(reason_out);
+        pthread_mutex_unlock(&g_vdec_mtx);
+        return -4;
+    }
     memset(in_h, 0, g_vd.in_mem.bytes);
-    for (int r = 0; r < H; r++) {
-        for (int c = 0; c < W; c++) {
-            uint16_t *dst = in_h + ((size_t)r * (size_t)W + (size_t)c) * 32u;
-            const size_t pix = (size_t)r * (size_t)W + (size_t)c;
+    for (int r = 0; r < IH; r++) {
+        for (int c = 0; c < IW; c++) {
+            uint16_t *dst = in_h + ((size_t)r * (size_t)OW + (size_t)c) * 32u;
+            const size_t pix = (size_t)r * (size_t)IW + (size_t)c;
             for (int ch = 0; ch < cin; ch++) {
-                dst[ch] = f2h(z[(size_t)ch * (size_t)H * (size_t)W + pix]);
+                dst[ch] = f2h(z[(size_t)ch * (size_t)IH * (size_t)IW + pix]);
             }
         }
     }
     AHardwareBuffer_unlock(g_vd.in_mem.buf, NULL);
     double io_ms = now_ms() - tio0;
 
+    const AhwbMem *const enc_in[3][4] = { { &g_vd.msk[0], &g_vd.msk[4], NULL }, { &g_vd.msk[1], &g_vd.msk[2], &g_vd.msk[4], NULL }, { &g_vd.msk[3], &g_vd.msk[4], &g_vd.msk[5], NULL } };
     /* Run 3 MDLA stages: g0 -> g1 -> g2 */
     double tg0 = now_ms();
-    int r0 = (force_fail == 3) ? -103 : vd_run_stage(&g_vd.api, g_vd.cmp[0], &g_vd.in_mem, &g_vd.mid_mem);
+    int r0 = (force_fail == 3) ? -103 : vd_run_stage(&g_vd.api, g_vd.cmp[0], &g_vd.in_mem, enc ? enc_in[0] : NULL, &g_vd.mid_mem);
     double g0_ms = now_ms() - tg0;
     if (r0 != 0) {
         snprintf(reason_out, reason_sz, "exec_fail(g0 rc=%d)", r0);
@@ -1085,10 +1224,10 @@ static int kd_vdec_mdla_try(
         pthread_mutex_unlock(&g_vdec_mtx);
         return r0;
     }
-    if (diag) vd_diag_buf("g0_mid", &g_vd.mid_mem, (size_t)H * (size_t)W * 384u, NULL);
+    if (diag) vd_diag_buf("g0_mid", &g_vd.mid_mem, g_vd.mid_mem.bytes / 2, NULL);
 
     double tg1 = now_ms();
-    int r1 = vd_run_stage(&g_vd.api, g_vd.cmp[1], &g_vd.mid_mem, &g_vd.up1_mem);
+    int r1 = vd_run_stage(&g_vd.api, g_vd.cmp[1], &g_vd.mid_mem, enc ? enc_in[1] : NULL, &g_vd.up1_mem);
     double g1_ms = now_ms() - tg1;
     if (r1 != 0) {
         snprintf(reason_out, reason_sz, "exec_fail(g1 rc=%d)", r1);
@@ -1096,10 +1235,10 @@ static int kd_vdec_mdla_try(
         pthread_mutex_unlock(&g_vdec_mtx);
         return r1;
     }
-    if (diag) vd_diag_buf("g1_up1", &g_vd.up1_mem, (size_t)(4 * H) * (size_t)(4 * W) * 192u, NULL);
+    if (diag) vd_diag_buf("g1_up1", &g_vd.up1_mem, g_vd.up1_mem.bytes / 2, NULL);
 
     double tg2 = now_ms();
-    int r2 = vd_run_stage(&g_vd.api, g_vd.cmp[2], &g_vd.up1_mem, &g_vd.out_mem);
+    int r2 = vd_run_stage(&g_vd.api, g_vd.cmp[2], &g_vd.up1_mem, enc ? enc_in[2] : NULL, &g_vd.out_mem);
     double g2_ms = now_ms() - tg2;
     if (r2 != 0) {
         snprintf(reason_out, reason_sz, "exec_fail(g2 rc=%d)", r2);
@@ -1122,7 +1261,16 @@ static int kd_vdec_mdla_try(
     const size_t npix = (size_t)PH * (size_t)PW;
     int bad = (force_fail == 4) ? 1 : 0;
     float out_max = 0.0f;
-    for (size_t i = 0; i < npix && !bad; i++) {
+    const size_t nlat = (size_t)ph * (size_t)pw;
+    for (size_t i = 0; enc && i < nlat && !bad; i++) {
+        for (size_t c = 0; c < 32u; c++) {
+            const float a = h2f(out_h[((i / (size_t)pw) * (size_t)W + i % (size_t)pw) * 32u + c]);
+            if (!isfinite(a)) { bad++; break; }
+            if (fabsf(a) > out_max) out_max = fabsf(a);
+            mean[c * nlat + i] = a;
+        }
+    }
+    for (size_t i = 0; !enc && i < npix && !bad; i++) {
         uint32_t v = 0xFFu;
         for (int c = 0; c < 3; c++) {
             float a = h2f(out_h[i * 3u + (size_t)c]);
@@ -1148,7 +1296,36 @@ static int kd_vdec_mdla_try(
      * - Pass: flush deferred .bin caches to disk (subsequent cache-hit runs pay 0 verify overhead).
      * - Fail (global MAE > 3/255, row/col bias > 6/255, or 64x64 patch max MAE > 12/255):
      *   reuse CPU tile-0 output directly in px, write versioned .bad marker, disable MDLA, return 0. */
-    if (g_vd.need_verify) {
+    if (g_vd.need_verify && enc && nlat <= 48u * 48u) {      /* a larger picture is left to the piece kd_venc_dispatch sends after it */
+        float *ref = (float *)malloc(nlat * 32u * sizeof(float));
+        const double tv0 = now_ms();
+        const int cr = ref ? kd_venc_cpu(dir, z, 8 * ph, 8 * pw, ref) : -3;
+        if (cr == 0) {
+            const double e = vd_rel_err(mean, ref, nlat * 32u);
+            const int vfail = force_fail == 5 || !(e < 0.03);
+            LOGI("vae verify %s: flux2 enc %dx%d rel=%.4f (cpu=%.2fs)", vfail ? "FAIL" : "PASS", 8 * pw, 8 * ph, e, (now_ms() - tv0) / 1e3);
+            if (vfail) {
+                memcpy(mean, ref, nlat * 32u * sizeof(float));
+                free(ref);
+                char bmsg[96];
+                const int bml = snprintf(bmsg, sizeof(bmsg), "verify_fail rel=%.4f tag=%s\n", e, g_vd.api.mdla_tag);
+                if (bml > 0) kd_write_file_atomic(badpath, bmsg, (size_t)bml);
+                snprintf(reason_out, reason_sz, "verify_fail(rel=%.3f)", e);
+                vd_mark_disabled_locked(reason_out);
+                pthread_mutex_unlock(&g_vdec_mtx);
+                return 0;
+            }
+            for (int s = 0; s < 3; s++) {
+                if (g_vd.pending_cbuf[s] && g_vd.pending_csz[s] > 0 && g_vd.pending_cpath[s][0])
+                    kd_write_file_atomic(g_vd.pending_cpath[s], g_vd.pending_cbuf[s], g_vd.pending_csz[s]);
+            }
+        } else {
+            LOGE("vae verify skipped: cpu reference failed rc=%d", cr);
+        }
+        free(ref);
+        vd_pending_free_locked();
+    }
+    if (g_vd.need_verify && !enc) {
         uint32_t *cpu_px = (uint32_t *)malloc(npix * sizeof(uint32_t));
         if (cpu_px) {
             const double tv0 = now_ms();
@@ -1176,13 +1353,13 @@ static int kd_vdec_mdla_try(
                     if (bml > 0) kd_write_file_atomic(badpath, bmsg, (size_t)bml);
                     snprintf(reason_out, reason_sz, "verify_fail(mae=%.1f,p64=%.1f,rc=%.1f)", mae, p64, rc_bias);
                     LOGE("vae verify FAIL: %s %dx%d mae=%.2f/255 patch64=%.2f/255 rc_bias=%.2f/255 (cpu=%.2fs) -> reused CPU tile0 & disabled MDLA",
-                         qw ? "qwen" : "flux2", PW, PH, mae, p64, rc_bias, cpu_ms / 1e3);
+                         qw == 2 ? "flux2 enc" : qw ? "qwen" : "flux2", PW, PH, mae, p64, rc_bias, cpu_ms / 1e3);
                     vd_mark_disabled_locked(reason_out);
                     pthread_mutex_unlock(&g_vdec_mtx);
                     return 0;
                 }
                 LOGI("vae verify PASS: %s %dx%d mae=%.2f/255 patch64=%.2f/255 rc_bias=%.2f/255 (cpu=%.2fs)",
-                     qw ? "qwen" : "flux2", PW, PH, mae, p64, rc_bias, cpu_ms / 1e3);
+                     qw == 2 ? "flux2 enc" : qw ? "qwen" : "flux2", PW, PH, mae, p64, rc_bias, cpu_ms / 1e3);
                 for (int s = 0; s < 3; s++) {
                     if (g_vd.pending_cbuf[s] && g_vd.pending_csz[s] > 0 && g_vd.pending_cpath[s][0]) {
                         int wr = kd_write_file_atomic(g_vd.pending_cpath[s], g_vd.pending_cbuf[s], g_vd.pending_csz[s]);
@@ -1205,7 +1382,7 @@ static int kd_vdec_mdla_try(
     const double ahwb_mb = (double)(g_vd.in_mem.bytes + g_vd.mid_mem.bytes + g_vd.up1_mem.bytes + g_vd.out_mem.bytes) / (1024.0 * 1024.0);
     if (diag) LOGI("DIAG vae g2_out: max=%.3f nan=0", out_max);
     LOGI("vae mdla: %s %dx%d tile=%.2fs (g0=%.0fms g1=%.0fms g2=%.0fms io=%.0fms) compile=%.2fs (hit=%d/3 cache=%.1fMB) ahwb=%.1fMB | avail=%lldMB rss=%lldMB",
-         qw ? "qwen" : "flux2", PW, PH, (now_ms() - t_total0) / 1e3, g0_ms, g1_ms, g2_ms, io_ms,
+         qw == 2 ? "flux2 enc" : qw ? "qwen" : "flux2", PW, PH, (now_ms() - t_total0) / 1e3, g0_ms, g1_ms, g2_ms, io_ms,
          compile_ms / 1e3, hits, cache_mb, ahwb_mb, read_mem_avail_mb(), read_rss_mb());
 
     pthread_mutex_unlock(&g_vdec_mtx);
@@ -1220,12 +1397,12 @@ static int kd_vdec_dispatch(const char *dir, const float *z, int H, int W, int q
     /* Default OFF (0) until on-device numerical check completes; enable with KD_VAE_MDLA=1 */
     const int use_mdla = kd_vdec_read_knob(dir, "KD_VAE_MDLA", 0);
     if (use_mdla != 0) {
-        if (atomic_load(&g_vdec_mdla_disabled)) {
+        if (atomic_load(&g_vdec_mdla_disabled[0])) {
             pthread_mutex_lock(&g_vdec_mtx);
-            snprintf(reason, sizeof(reason), "prev_fail:%s", g_vdec_disable_reason);
+            snprintf(reason, sizeof(reason), "prev_fail:%s", g_vdec_disable_reason[0]);
             pthread_mutex_unlock(&g_vdec_mtx);
         } else {
-            int mr = kd_vdec_mdla_try(dir, z, H, W, qw, px, reason, sizeof(reason));
+            int mr = kd_vdec_mdla_try(dir, z, H, W, qw, px, NULL, 0, 0, reason, sizeof(reason));
             if (mr == 0) return 0;
             /* Fall through to CPU kd_vdec_impl for this tile (device is already marked sticky-disabled) */
         }
@@ -1234,11 +1411,66 @@ static int kd_vdec_dispatch(const char *dir, const float *z, int H, int W, int q
     const double t0 = now_ms();
     int r = kd_vdec_impl(dir, z, H, W, qw, px);
     LOGI("vae cpu: %s %dx%d tile=%.2fs (reason=%s rc=%d)",
-         qw ? "qwen" : "flux2", PW, PH, (now_ms() - t0) / 1e3, reason, r);
+         qw == 2 ? "flux2 enc" : qw ? "qwen" : "flux2", PW, PH, (now_ms() - t0) / 1e3, reason, r);
     return r;
 }
 
+/* freshly made graphs that a large picture went through are compared with the CPU on a piece of it. 0: they agree, or were compared before */
+static int vd_enc_piece(const char *dir, const float *rgb, int H, int W, int ch, int cw) {
+    pthread_mutex_lock(&g_vdec_mtx);
+    const int due = g_vd.loaded && g_vd.qw == 2 && g_vd.need_verify;
+    pthread_mutex_unlock(&g_vdec_mtx);
+    if (!due) return 0;
+    const int h = H < 256 ? H : 256, w = W < 256 ? W : 256, y0 = (H - h) / 2, x0 = (W - w) / 2;
+    float *x = (float *)malloc((size_t)3 * (size_t)h * (size_t)w * 4), *m = (float *)malloc((size_t)32 * (size_t)(h / 8) * (size_t)(w / 8) * 4);
+    char reason[160];
+    int r = -3;
+    if (x && m) {
+        for (int c = 0; c < 3; c++) for (int y = 0; y < h; y++)
+            memcpy(x + ((size_t)c * h + y) * w, rgb + ((size_t)c * H + y0 + y) * W + x0, (size_t)w * 4);
+        r = kd_vdec_mdla_try(dir, x, ch, cw, 2, NULL, m, h / 8, w / 8, reason, sizeof(reason));
+        if (!r && atomic_load(&g_vdec_mdla_disabled[1])) r = -12;
+    }
+    free(x); free(m);
+    return r;
+}
+
+/* rgb [3, H, W] in -1..1 (multiples of 16) -> the latent's mean [32, H/8, W/8]: on the NPU, else on the CPU. 0 when done, 1 when the CPU did it */
+enum { KD_VENC_SIDE = 1024, KD_VENC_LONG = 1344 };      /* the canvases: for references, and for a start picture with a longer side */
+static int kd_venc_dispatch(const char *dir, const float *rgb, int H, int W, float *mean) {
+    char reason[160] = "switch_off";
+    if (H < 16 || W < 16 || H % 16 || W % 16) return -1;
+    if (kd_vdec_read_knob(dir, "KD_VAE_MDLA", 0) && kd_vdec_read_knob(dir, "KD_VENC_MDLA", 1)) {
+        if (atomic_load(&g_vdec_mdla_disabled[1])) snprintf(reason, sizeof(reason), "prev_fail");
+        else {
+            /* the smaller canvas it fits, else the picture's own size */
+            const int side = H > W ? H : W, cv = side <= KD_VENC_SIDE ? KD_VENC_SIDE : side <= KD_VENC_LONG ? KD_VENC_LONG : 0;
+            const int ch = (cv ? cv : H) / 8, cw = (cv ? cv : W) / 8;
+            if (kd_vdec_mdla_try(dir, rgb, ch, cw, 2, NULL, mean, H / 8, W / 8, reason, sizeof(reason)) == 0 && vd_enc_piece(dir, rgb, H, W, ch, cw) == 0) return 0;
+        }
+    }
+    const int r = kd_venc_cpu(dir, rgb, H, W, mean);
+    LOGI("venc cpu: %dx%d (reason=%s rc=%d)", W, H, reason, r);
+    return r ? r : 1;
+}
+
 #if !defined(KD_HOST_TEST) && !defined(KD_VDEC_MDLA_HOST_TEST)
+JNIEXPORT jint JNICALL Java_dev_kroma_open_DEngine_nVenc(
+    JNIEnv *env, jclass cls, jstring jdir, jfloatArray jrgb, jint H, jint W, jfloatArray jmean
+) {
+    (void)cls;
+    if (H < 16 || W < 16 || H > 4096 || W > 4096 || (*env)->GetArrayLength(env, jrgb) < 3 * H * W ||
+        (*env)->GetArrayLength(env, jmean) < 32 * (H / 8) * (W / 8)) return -1;
+    const char *dir = (*env)->GetStringUTFChars(env, jdir, NULL);
+    jfloat *x = (*env)->GetFloatArrayElements(env, jrgb, NULL);
+    jfloat *m = (*env)->GetFloatArrayElements(env, jmean, NULL);
+    const int r = dir && x && m ? kd_venc_dispatch(dir, x, H, W, m) : -3;
+    if (m) (*env)->ReleaseFloatArrayElements(env, jmean, m, r >= 0 ? 0 : JNI_ABORT);
+    if (x) (*env)->ReleaseFloatArrayElements(env, jrgb, x, JNI_ABORT);
+    if (dir) (*env)->ReleaseStringUTFChars(env, jdir, dir);
+    return r;
+}
+
 JNIEXPORT jint JNICALL Java_dev_kroma_open_DEngine_nVdec(
     JNIEnv *env, jclass cls, jstring jdir, jfloatArray jz, jint H, jint W, jint qw, jintArray jpx
 ) {

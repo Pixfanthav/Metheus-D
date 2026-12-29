@@ -94,6 +94,7 @@
     <string name="pictures_the_classifier_rates_as">"판별 모델이 성인물로 분류한 이미지도 표시하고 저장합니다. 미성년자 관련 콘텐츠는 계속 차단됩니다. 생성한 결과물의 책임은 사용자에게 있습니다."</string>
     <string name="turn_on">"켜기"</string>
     <string name="preparing">"준비 중…"</string>
+    <string name="first_at_this_size">"이 크기는 처음이라 NPU에 맞춰 준비하는 중입니다. 30초쯤 걸리고 다음부터는 바로 시작합니다"</string>
     <string name="progress">"진행 상황"</string>
     <string name="kroma_is_working">"Metheus 작업 중"</string>
     <string name="prompt_too_long_only_the">"프롬프트가 길어 %2$s 토큰 중 앞 %1$s 토큰만 씁니다"</string>
@@ -497,4 +498,6 @@
     <string name="fixed_prompt_hint">"이 모델에서만, 프롬프트 앞에 항상 붙습니다"</string>
     <string name="negative_prompt">"네거티브 프롬프트"</string>
     <string name="storage_unavailable">지금 휴대폰 저장 공간을 쓸 수 없습니다. 앱을 닫고 잠시 뒤 다시 열어 주세요.</string>
+    <string name="model_stand_in">"%1$s이(가) 이 폰에 없어 %2$s로 열었습니다."</string>
+    <string name="newer_version">"새 버전(%1$s)이 나왔습니다. 누르면 받는 페이지가 열립니다."</string>
 </resources>

@@ -94,6 +94,7 @@
     <string name="pictures_the_classifier_rates_as">"Bilder, die der Klassifikator als Inhalt für Erwachsene einstuft, werden angezeigt und gespeichert. Inhalte mit Minderjährigen bleiben gesperrt. Du bist für das verantwortlich, was du erzeugst."</string>
     <string name="turn_on">"Einschalten"</string>
     <string name="preparing">"Vorbereiten…"</string>
+    <string name="first_at_this_size">"Erstes Bild in dieser Größe: Das Modell wird für die NPU vorbereitet, einmalig etwa eine halbe Minute"</string>
     <string name="progress">"Fortschritt"</string>
     <string name="kroma_is_working">"Metheus arbeitet"</string>
     <string name="prompt_too_long_only_the">"Prompt zu lang: nur die ersten %1$s von %2$s Tokens werden verwendet"</string>
@@ -497,4 +498,6 @@
     <string name="fixed_prompt_hint">"Nur für dieses Modell, immer vor den Prompt gesetzt"</string>
     <string name="negative_prompt">"Negativer Prompt"</string>
     <string name="storage_unavailable">Der Speicher des Telefons ist gerade nicht verfügbar. Schließe die App und öffne sie gleich noch einmal.</string>
+    <string name="model_stand_in">"%1$s ist nicht auf diesem Telefon, %2$s wurde geöffnet."</string>
+    <string name="newer_version">"Version %1$s ist erschienen. Tippen öffnet die Seite."</string>
 </resources>

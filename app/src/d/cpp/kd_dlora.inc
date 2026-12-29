@@ -5,8 +5,8 @@
  * Design:
  *   - Loaded once via DEngine.nLora(h, set) (Anima) or DEngine.nK2Lora(h, set) (Klein):
  *     * Parses LoraSet via kd_read_set (reusing kd_lbake.inc validation & error codes -1..-8).
- *     * Stores A [R, K] and B [N, R] in FP16 (~91.5 MB Anima / ~118 MB Klein @ R=32) with per-rank FP32 strength.
- *     * Pre-permutes Klein Q/K rows of B & DoRA-axis0 mag at load time -> zero runtime permute overhead.
+ *     * Stores A [R, K] and B [N, R] in FP16 with per-rank FP32 strength.
+ *     * Pre-permutes Klein Q/K rows of B & DoRA-axis0 mag at load time.
  *     * Merges plain LoRA/LoHa patches (no DoRA/LoKr) on the same Linear into one fast-path GEMM-add.
  *     * Precomputes DoRA scales ONCE at open time (including Klein single-block joint [o|d] 4D DoRA).
  *     * Applies Anima `final` LoRA once at open time into DEng->wfin.
@@ -596,7 +596,7 @@ static void kd_run_mat_apply_subk_mt(const KdRunMat *m, uint16_t *W, int N, int 
     }
 }
 
-/* ---------------- Open-Time DoRA Norm Precomputation (1x at load, 0x per step) ---------------- */
+/* ---------------- Open-Time DoRA Norm Precomputation ---------------- */
 typedef struct {
     const KdRunPatch *p;
     const uint16_t *W;
@@ -796,7 +796,7 @@ static int deng_set_lora_impl(DEng *e, const char *set_path) {
     KdAnimaLora *lora = (KdAnimaLora *)calloc(1, sizeof(*lora));
     if (!lora) return -3;
     lora->nb = e->nb;
-    int nt = kd_read_knob(e->dir, "KD_LORA_THREADS", 4);
+    int nt = kd_read_knob(e->dir, "KD_LORA_THREADS", kd_is55(&e->api) || kd_is61(&e->api) ? 8 : 4);
     if (nt < 1) nt = 1; else if (nt > 8) nt = 8;
     lora->n_threads = nt;
     lora->blk_any = (uint8_t *)calloc((size_t)e->nb, 1);
@@ -1009,8 +1009,7 @@ static int kd_klein_set_lora_impl(KdKlein *e, const char *set_path) {
     if (!e) return -4;
 
     if (e->lora) { kd_klein_lora_free(e->lora); e->lora = NULL; }
-    e->loaded_blk[0] = -1;
-    e->loaded_blk[1] = -1;
+    for (int s = 0; s < 4; s++) e->loaded_blk[s] = -1;
 
     if (!set_path || !set_path[0]) return 0;
     if (e->fmt < 0 || e->fmt > 3) {
@@ -1032,7 +1031,7 @@ static int kd_klein_set_lora_impl(KdKlein *e, const char *set_path) {
     KdKleinLora *lora = (KdKleinLora *)calloc(1, sizeof(*lora));
     if (!lora) return -3;
     lora->nb = nb; lora->nd = nd; lora->D = D; lora->n_streams = n_streams;
-    int nt = kd_read_knob(e->dir, "KD_LORA_THREADS", 4);
+    int nt = kd_read_knob(e->dir, "KD_LORA_THREADS", kd_is55(&e->api) || kd_is61(&e->api) ? 8 : 4);
     if (nt < 1) nt = 1; else if (nt > 8) nt = 8;
     lora->n_threads = nt;
     lora->stream_any = (uint8_t *)calloc((size_t)n_streams, 1);

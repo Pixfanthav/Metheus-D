@@ -40,7 +40,8 @@ static void *kd_kte_read_fn(void *a_) {
     KdKteReadJob *r = (KdKteReadJob *)a_;
     char p[640];
     snprintf(p, sizeof(p), "%s/kte_l%d.w", r->dir, r->idx);
-    r->err = read_exact(p, r->buf, r->bytes);
+    const KdPart whole = { 0, r->bytes, 0, 1, { r->buf } };
+    r->err = kd_read_parts(p, &whole, 1);
     return NULL;
 }
 
@@ -140,17 +141,86 @@ static void kd_gemm_block64(const float *x, const float *w64, float *y, int T, i
     }
 }
 
+#if defined(__aarch64__)
+/* fp16 or q8 weights of 16 rows (panel j of a [N, K] matrix), columns k0 .. k0 + kc, as fp32 [kc, 16]; k0 and kc whole tiles of 32 */
+static void kd_kte_pack(const uint8_t *raw, float *o, int N, int K, int j, int k0, int kc, int fmt) {
+    const int kb = K / 32, c0 = (j & 1) * 16;
+    for (int kt = k0 / 32; kt < (k0 + kc) / 32; kt++) {
+        const size_t b = (size_t)(j / 2) * kb + kt;
+        if (fmt == 0) {
+            const uint16_t *s = (const uint16_t *)raw + b * 1024 + 2 * c0;
+            for (int p = 0; p < 16; p++, o += 32) {
+                const uint16x8x2_t a = vld2q_u16(s + p * 64), e = vld2q_u16(s + p * 64 + 16);
+                for (int m = 0; m < 2; m++) {
+                    const float16x8_t l = vreinterpretq_f16_u16(a.val[m]), h = vreinterpretq_f16_u16(e.val[m]);
+                    vst1q_f32(o + m * 16, vcvt_f32_f16(vget_low_f16(l))); vst1q_f32(o + m * 16 + 4, vcvt_high_f32_f16(l));
+                    vst1q_f32(o + m * 16 + 8, vcvt_f32_f16(vget_low_f16(h))); vst1q_f32(o + m * 16 + 12, vcvt_high_f32_f16(h));
+                }
+            }
+        } else {
+            const int8_t *s = (const int8_t *)raw + b * 1024 + 2 * c0;
+            const float16x8_t s0 = vreinterpretq_f16_u16(vld1q_u16((const uint16_t *)(raw + (size_t)N * K) + b * 32 + c0)), s1 = vreinterpretq_f16_u16(vld1q_u16((const uint16_t *)(raw + (size_t)N * K) + b * 32 + c0 + 8));
+            const float32x4_t sc[4] = {vcvt_f32_f16(vget_low_f16(s0)), vcvt_high_f32_f16(s0), vcvt_f32_f16(vget_low_f16(s1)), vcvt_high_f32_f16(s1)};
+            for (int p = 0; p < 16; p++, o += 32) {
+                const int8x16x2_t a = vld2q_s8(s + p * 64);
+                for (int m = 0; m < 2; m++) {
+                    const int16x8_t l = vmovl_s8(vget_low_s8(a.val[m])), h = vmovl_high_s8(a.val[m]);
+                    vst1q_f32(o + m * 16, vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(l))), sc[0])); vst1q_f32(o + m * 16 + 4, vmulq_f32(vcvtq_f32_s32(vmovl_high_s16(l)), sc[1]));
+                    vst1q_f32(o + m * 16 + 8, vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(h))), sc[2])); vst1q_f32(o + m * 16 + 12, vmulq_f32(vcvtq_f32_s32(vmovl_high_s16(h)), sc[3]));
+                }
+            }
+        }
+    }
+}
+/* y [M rows, 16] (+)= x [M, kc] w [kc, 16]; M up to 5 (20 sums, 5 rows and 4 weights fill the registers), constant where it is called */
+static inline __attribute__((always_inline)) void kd_kte_mul(const float *x, int K, const float *w, int kc, float *y, int N, int add, const int M) {
+    float32x4_t c[5][4];
+    for (int m = 0; m < M; m++) for (int i = 0; i < 4; i++) c[m][i] = add ? vld1q_f32(y + (size_t)m * N + i * 4) : vdupq_n_f32(0.f);
+    for (int k = 0; k < kc; k += 4, w += 64) {
+        float32x4_t v[5];
+        for (int m = 0; m < M; m++) v[m] = vld1q_f32(x + (size_t)m * K + k);
+#define KD_LANE(l) { const float32x4_t a0 = vld1q_f32(w + 16 * l), a1 = vld1q_f32(w + 16 * l + 4), a2 = vld1q_f32(w + 16 * l + 8), a3 = vld1q_f32(w + 16 * l + 12); \
+        for (int m = 0; m < M; m++) { c[m][0] = vfmaq_laneq_f32(c[m][0], a0, v[m], l); c[m][1] = vfmaq_laneq_f32(c[m][1], a1, v[m], l); \
+            c[m][2] = vfmaq_laneq_f32(c[m][2], a2, v[m], l); c[m][3] = vfmaq_laneq_f32(c[m][3], a3, v[m], l); } }
+        KD_LANE(0) KD_LANE(1) KD_LANE(2) KD_LANE(3)
+#undef KD_LANE
+    }
+    for (int m = 0; m < M; m++) for (int i = 0; i < 4; i++) vst1q_f32(y + (size_t)m * N + i * 4, c[m][i]);
+}
+#endif
+
 typedef struct {
     const float *x;
     const uint8_t *w_raw;
     float *y;
     float *wbuf;
-    int T, K, N, fmt, add, g0, g1;
+    int T, K, N, fmt, add;
+    atomic_int *next;      /* the next 16 rows (64 for the other formats) for whichever thread is free */
 } KdKteGemmJob;
 
 static void *kd_kte_gemm_worker(void *a_) {
     const KdKteGemmJob *j = (const KdKteGemmJob *)a_;
-    for (int g = j->g0; g < j->g1; g++) {
+#if defined(__aarch64__)
+    enum { KC = 512, M = 5 };
+    if (j->fmt < 2 && j->K % 32 == 0) {
+        for (int q; (q = atomic_fetch_add(j->next, 1)) < j->N / 16;) for (int k0 = 0; k0 < j->K; k0 += KC) {
+            const int kc = j->K - k0 < KC ? j->K - k0 : KC, add = j->add || k0;
+            kd_kte_pack(j->w_raw, j->wbuf, j->N, j->K, q, k0, kc, j->fmt);
+            int r = 0;
+            for (; r + M <= j->T; r += M) kd_kte_mul(j->x + (size_t)r * j->K + k0, j->K, j->wbuf, kc, j->y + (size_t)r * j->N + q * 16, j->N, add, M);
+            const float *x = j->x + (size_t)r * j->K + k0;
+            float *y = j->y + (size_t)r * j->N + q * 16;
+            switch (j->T - r) {
+                case 4: kd_kte_mul(x, j->K, j->wbuf, kc, y, j->N, add, 4); break;
+                case 3: kd_kte_mul(x, j->K, j->wbuf, kc, y, j->N, add, 3); break;
+                case 2: kd_kte_mul(x, j->K, j->wbuf, kc, y, j->N, add, 2); break;
+                case 1: kd_kte_mul(x, j->K, j->wbuf, kc, y, j->N, add, 1); break;
+            }
+        }
+        return NULL;
+    }
+#endif
+    for (int g; (g = atomic_fetch_add(j->next, 1)) < j->N / 64;) {
         kd_unpack_group_f32(j->w_raw, j->wbuf, j->N, j->K, g, j->fmt);
         kd_gemm_block64(j->x, j->wbuf, j->y, j->T, j->K, j->N, g * 64, j->add);
     }
@@ -158,17 +228,15 @@ static void *kd_kte_gemm_worker(void *a_) {
 }
 
 static void kd_kte_gemm_mt(const float *x, const uint8_t *w_raw, float *y, float *wscratch, int T, int K, int N, int fmt, int add) {
-    const int ng = N / 64;
     pthread_t th[KD_KT_NT];
     KdKteGemmJob jb[KD_KT_NT];
     int st[KD_KT_NT];
-    const size_t per = (size_t)64 * K;
+    atomic_int next = 0;
     for (int p = 0; p < KD_KT_NT; p++) {
-        jb[p] = (KdKteGemmJob){ x, w_raw, y, wscratch + (size_t)p * per, T, K, N, fmt, add, ng * p / KD_KT_NT, ng * (p + 1) / KD_KT_NT };
-        st[p] = p && jb[p].g0 < jb[p].g1 && !pthread_create(&th[p], NULL, kd_kte_gemm_worker, &jb[p]);
-        if (p && !st[p] && jb[p].g0 < jb[p].g1) kd_kte_gemm_worker(&jb[p]);
+        jb[p] = (KdKteGemmJob){ x, w_raw, y, wscratch + (size_t)p * 64 * K, T, K, N, fmt, add, &next };
+        st[p] = p && !pthread_create(&th[p], NULL, kd_kte_gemm_worker, &jb[p]);
     }
-    if (jb[0].g0 < jb[0].g1) kd_kte_gemm_worker(&jb[0]);
+    kd_kte_gemm_worker(&jb[0]);
     for (int p = 1; p < KD_KT_NT; p++) if (st[p]) pthread_join(th[p], NULL);
 }
 

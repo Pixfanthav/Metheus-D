@@ -489,6 +489,112 @@ static int build_klein_d2_model(NeuronAPI *api, uint32_t MT, uint32_t MI, uint32
     return 0;
 }
 
+/* The blocks in three kinds of graphs (fp16) for several cores at once, the rows in P parts and a matrix in ks columns: the queries, keys and values of M rows; the attention
+ * of some heads over L rows; the output product and the feed-forward of M rows */
+enum { KD_KL_MOST = 8, KD_KL_GROUPS = KD_HD_GROUPS };
+typedef struct { KdRows k; MBuilder b; uint32_t in[128]; int n, ks; uint32_t D, H, ksc; } KdKlRows;
+static int kd_kl_begin(KdKlRows *g, NeuronAPI *api, uint32_t D, int ks) {
+    memset(g, 0, sizeof(*g));
+    mb_init(&g->b, api);
+    g->D = D; g->H = D / 128; g->ks = ks;
+    return g->b.err;
+}
+static uint32_t kd_kl_in2(KdKlRows *g, uint32_t a, uint32_t c) { return g->in[g->n++] = mb_f16_2d(&g->b, a, c); }
+static uint32_t kd_kl_in3(KdKlRows *g, uint32_t a, uint32_t c, uint32_t d) { return g->in[g->n++] = mb_f16_3d(&g->b, a, c, d); }
+static void kd_kl_w(KdKlRows *g, uint32_t w[4]) { for (int p = 0; p < g->ks; p++) w[p] = kd_kl_in2(g, g->D, g->D / (uint32_t)g->ks); }
+static void kd_kl_consts(KdKlRows *g) { kd_rows_consts(&g->k, &g->b, g->D); g->ksc = mb_i32(&g->b, g->ks); }
+static uint32_t kd_kl_ln(KdKlRows *g, uint32_t x, uint32_t sh, uint32_t sc, uint32_t lns, uint32_t M) { return build_ln_mod(&g->b, x, sh, sc, lns, M, g->D, g->k.act, g->k.ax1, g->k.i1, g->k.axn, g->k.csq); }
+static uint32_t kd_kl_plus(KdKlRows *g, uint32_t x, uint32_t y, uint32_t gate, uint32_t M) {
+    return op_bin2(&g->b, ANEURALNETWORKS_ADD, x, op_bin2(&g->b, ANEURALNETWORKS_MUL, y, gate, M, g->D, g->k.act), M, g->D, g->k.act);
+}
+static uint32_t kd_kl_ff(KdKlRows *g, uint32_t h, const uint32_t wg[3][4], const uint32_t wu[3][4], const uint32_t wd[3][4], uint32_t M) {
+    static const uint32_t none[3] = {0};
+    uint32_t hp[4];
+    kd_prep_in_lin(&g->b, h, M, g->D, g->ks, 0, g->k.i1, g->ksc, hp);
+    return kd_build_swiglu3(&g->b, hp, wg, wu, wd, none, none, none, M, g->D, g->ks, 0, g->k.act, g->k.f0, g->k.t1, g->k.i1, g->ksc);
+}
+static int kd_kl_end(KdKlRows *g, const uint32_t *out, uint32_t n_out, NeuronModel **out_mdl, int *out_n_ops, int32_t **out_op_codes) {
+    NeuronAPI *api = g->b.api;
+    api->Model_identifyInputsAndOutputs(g->b.mdl, (uint32_t)g->n, g->in, n_out, out);
+    const int r = g->b.err ? g->b.err : api->Model_finish(g->b.mdl);
+    if (r) { api->Model_free(g->b.mdl); mb_free_meta(&g->b); return r; }
+    *out_mdl = g->b.mdl;
+    if (out_n_ops) *out_n_ops = g->b.n_ops;
+    if (out_op_codes) { *out_op_codes = g->b.op_codes; g->b.op_codes = NULL; }
+    mb_free_meta(&g->b);
+    return 0;
+}
+/* M rows' normed input h by part and their queries, keys and values [H, M, 128], turned by their places */
+static void kd_kl_qkv(KdKlRows *g, uint32_t M, int P, const uint32_t *xp, uint32_t co, uint32_t si, uint32_t sh, uint32_t sc, uint32_t lns, uint32_t qn, uint32_t kn, uint32_t w[3][4], uint32_t *h, uint32_t out[3]) {
+    KdRows *k = &g->k;
+    const uint32_t MP = M / (uint32_t)P, cp = mb_i32(&g->b, P);
+    int32_t s3[3] = {(int32_t)MP, (int32_t)g->H, 128};
+    const uint32_t shp = mb_i32_1d(&g->b, s3, 3);
+    uint32_t cop[KD_KL_MOST], sip[KD_KL_MOST], part[3][KD_KL_MOST];
+    for (int p = 0; p < P && P > 1; p++) { cop[p] = mb_f16_3d(&g->b, 1, MP, 64); sip[p] = mb_f16_3d(&g->b, 1, MP, 64); }
+    kd_rows_split(k, co, k->i1, cp, P, cop); kd_rows_split(k, si, k->i1, cp, P, sip);
+    for (int p = 0; p < P; p++) {
+        uint32_t hp[4];
+        h[p] = kd_kl_ln(g, xp[p], sh, sc, lns, MP);
+        kd_prep_in_lin(&g->b, h[p], MP, g->D, g->ks, 0, k->i1, g->ksc, hp);
+        for (int m = 0; m < 3; m++) {
+            uint32_t y = kd_rows_turn(k, kd_rows_shape(k, kd_op_lin(&g->b, hp, w[m], 0, MP, g->D, g->ks, 0, k->act, k->f0, k->t1), shp, MP, g->H, 128), g->H, MP, 128);
+            if (m < 2) y = build_rope3(&g->b, build_rms3(&g->b, y, m ? kn : qn, g->H, MP, 128, k->act, k->axn, k->crms), cop[p], sip[p], g->H, MP, k->act, k->i2);
+            part[m][p] = y;
+        }
+    }
+    for (int m = 0; m < 3; m++) out[m] = kd_rows_join(k, part[m], P, k->i1, g->H, M, 128);
+}
+/* the queries, then the keys, then the values, [heads, M, 128] each */
+static int build_klein_d1_rows(NeuronAPI *api, uint32_t M, uint32_t D, int ks, int P, uint32_t heads, NeuronModel **out_mdl, int *out_n_ops, int32_t **out_op_codes) {
+    KdKlRows g;
+    const uint32_t n = D / 128 / heads;
+    if (P > KD_KL_MOST || M % (uint32_t)P || n * heads * 128 != D || n > KD_KL_GROUPS || kd_kl_begin(&g, api, D, ks)) return -1;
+    const uint32_t x = kd_kl_in2(&g, M, D), co = kd_kl_in3(&g, 1, M, 64), si = kd_kl_in3(&g, 1, M, 64), sc = kd_kl_in2(&g, 1, D), sh = kd_kl_in2(&g, 1, D), qn = kd_kl_in3(&g, 1, 1, 128), kn = kd_kl_in3(&g, 1, 1, 128);
+    uint32_t w[3][4], xp[KD_KL_MOST], h[KD_KL_MOST], j[3], out[3 * KD_KL_GROUPS];
+    for (int m = 0; m < 3; m++) kd_kl_w(&g, w[m]);
+    const uint32_t lns = kd_kl_in2(&g, 1, 1);
+    kd_kl_consts(&g);
+    for (int p = 0; p < P && P > 1; p++) xp[p] = mb_f16_2d(&g.b, M / (uint32_t)P, D);
+    kd_rows_split(&g.k, x, g.k.i0, mb_i32(&g.b, P), P, xp);
+    kd_kl_qkv(&g, M, P, xp, co, si, sh, sc, lns, qn, kn, w, h, j);
+    for (uint32_t i = 0; i < 3 * n && n > 1; i++) out[i] = mb_f16_3d(&g.b, heads, M, 128);
+    for (int m = 0; m < 3; m++) kd_rows_split(&g.k, j[m], g.k.i0, mb_i32(&g.b, (int32_t)n), (int)n, out + (uint32_t)m * n);
+    return kd_kl_end(&g, out, 3 * n, out_mdl, out_n_ops, out_op_codes);
+}
+/* The rows x and the attention's, in pieces [M, heads 128]. single: x + gate (out(a) + ff(norm x)), vectors scale, shift, gate; else x1 = x + gate0 out(a), x1 + gate ff(norm x1),
+ * vectors gate0, scale, shift, gate. Then the matrices (out, 3 gates, 3 ups, 3 downs) and the norm's scale */
+static int build_klein_out_rows(NeuronAPI *api, uint32_t M, uint32_t D, int ks, int P, uint32_t heads, int single, NeuronModel **out_mdl, int *out_n_ops, int32_t **out_op_codes) {
+    KdKlRows g;
+    const uint32_t W = heads * 128, MP = M / (uint32_t)P, WK = D / (uint32_t)ks, per = WK / W;      /* per pieces a column */
+    if (P > KD_KL_MOST || M % (uint32_t)P || per * W != WK || D / W > KD_HEADS || kd_kl_begin(&g, api, D, ks)) return -1;
+    uint32_t a[KD_HEADS], vec[4], w[4], wg[3][4], wu[3][4], wd[3][4], xp[KD_KL_MOST], ap[KD_KL_MOST][4], y[KD_KL_MOST];
+    const uint32_t x = kd_kl_in2(&g, M, D);
+    for (uint32_t i = 0; i < D / W; i++) a[i] = kd_kl_in2(&g, M, W);
+    for (int i = single; i < 4; i++) vec[i] = kd_kl_in2(&g, 1, D);
+    kd_kl_w(&g, w);
+    for (int c = 0; c < 3; c++) kd_kl_w(&g, wg[c]);
+    for (int c = 0; c < 3; c++) kd_kl_w(&g, wu[c]);
+    for (int c = 0; c < 3; c++) kd_kl_w(&g, wd[c]);
+    const uint32_t lns = kd_kl_in2(&g, 1, 1);
+    kd_kl_consts(&g);
+    const uint32_t cp = mb_i32(&g.b, P);
+    for (int p = 0; p < P && P > 1; p++) xp[p] = mb_f16_2d(&g.b, MP, D);
+    kd_rows_split(&g.k, x, g.k.i0, cp, P, xp);
+    for (int c = 0; c < ks; c++) {
+        uint32_t part[KD_KL_MOST];
+        for (int p = 0; p < P && P > 1; p++) part[p] = mb_f16_2d(&g.b, MP, WK);
+        kd_rows_split(&g.k, kd_rows_join(&g.k, a + (uint32_t)c * per, (int)per, g.k.i1, 0, M, WK), g.k.i0, cp, P, part);
+        for (int p = 0; p < P; p++) ap[p][c] = part[p];
+    }
+    for (int p = 0; p < P; p++) {
+        const uint32_t o = kd_op_lin(&g.b, ap[p], w, 0, MP, D, ks, 0, g.k.act, g.k.f0, g.k.t1), x1 = single ? xp[p] : kd_kl_plus(&g, xp[p], o, vec[0], MP);
+        const uint32_t ff = kd_kl_ff(&g, kd_kl_ln(&g, x1, vec[2], vec[1], lns, MP), wg, wu, wd, MP);
+        y[p] = kd_kl_plus(&g, x1, single ? op_bin2(&g.b, ANEURALNETWORKS_ADD, o, ff, MP, D, g.k.act) : ff, vec[3], MP);
+    }
+    const uint32_t out = kd_rows_join(&g.k, y, P, g.k.i0, 0, M, D);
+    return kd_kl_end(&g, &out, 1, out_mdl, out_n_ops, out_op_codes);
+}
 typedef struct KdKleinLora KdKleinLora;
 static void kd_klein_lora_free(KdKleinLora *l);
 static int  kd_klein_lora_has_stream(const KdKleinLora *l, int sid);
@@ -499,6 +605,12 @@ static void kd_klein_lora_log_step(const KdKleinLora *l, double dbl_ms, double s
 typedef struct {
     NeuronAPI api;
     CreateFromAHWB_t createAHWB;
+    /* rows: the blocks in the small graphs (KD_KR_*), else the four below */
+    int rows, r_MT, r_MI;
+    KdHeads hd;      /* the attention: queries, keys, values of the text's rows and the picture's together */
+    NeuronModel *mdl_r[6];
+    NeuronCompilation *cmp_r[6];
+    AhwbMem gt[3][KD_KL_GROUPS], gi[3][KD_KL_GROUPS];      /* the same of the text's rows and of the picture's, before they are joined */
     NeuronModel *mdl_d1t, *mdl_d1i, *mdl_d2, *mdl_s;
     NeuronCompilation *cmp_d1t, *cmp_d1i, *cmp_d2, *cmp_s;
 
@@ -513,9 +625,10 @@ typedef struct {
     uint16_t *norms_h;
 
     /* Dual-use 2x13 AHWB weight pool (490 MB fp16 or 245 MB w8a16): slot0=txt, slot1=img for double; ping-pong for single */
-    AhwbMem wmem[2][13];
-    uint16_t *wsc[2][13]; /* per-row fp16 absmax scales when use_w8a16 == 1 */
-    int loaded_blk[2];
+    int slots;      /* 4: one more pair (rows only), the next double block or the first single one read ahead */
+    AhwbMem wmem[4][13][4];      /* a matrix in ksplit columns, each in a buffer of its own */
+    uint16_t *wsc[4][13]; /* per-row fp16 absmax scales when use_w8a16 == 1 */
+    int loaded_blk[4];
     uint8_t *raw_mat;   /* max 1 matrix [3*D, D] in fmt (~56.6 MB max) */
     uint16_t *unp_tmp;  /* max 1 matrix [3*D, D] fp16 (56.6 MB) */
     int8_t *q8_tmp;     /* 1 matrix [D, D] int8 scratch for W8A16 K-split=2 packing */
@@ -532,55 +645,87 @@ typedef struct {
     int step_lora_streams;
 } KdKlein;
 
-static void kd_pack_kn_f16(const uint16_t *src, uint16_t *dst, int D, int ksplit) {
+static void kd_pack_kn_f16(const uint16_t *src, void *const dst[4], int D, int ksplit) {
     const int Wk = D / ksplit;
     for (int p = 0; p < ksplit; p++) {
-        uint16_t *dp = dst + (size_t)p * (size_t)D * (size_t)Wk;
+        uint16_t *dp = (uint16_t *)dst[p];
         for (int r = 0; r < D; r++) {
             memcpy(dp + (size_t)r * Wk, src + (size_t)r * D + (size_t)p * Wk, (size_t)Wk * 2);
         }
     }
 }
 
-static void kd_pack_kn_i8(const int8_t *src, int8_t *dst, int D, int ksplit) {
+static void kd_pack_kn_i8(const int8_t *src, void *const dst[4], int D, int ksplit) {
     const int Wk = D / ksplit;
     for (int p = 0; p < ksplit; p++) {
-        int8_t *dp = dst + (size_t)p * (size_t)D * (size_t)Wk;
+        int8_t *dp = (int8_t *)dst[p];
         for (int r = 0; r < D; r++) {
             memcpy(dp + (size_t)r * Wk, src + (size_t)r * D + (size_t)p * Wk, (size_t)Wk);
         }
     }
 }
 
-static void kd_klein_store_mat(KdKlein *e, const uint16_t *src_f16, void *dst_w, uint16_t *dst_sc) {
+static void kd_klein_store_mat(KdKlein *e, const uint16_t *src_f16, void *const dst_w[4], uint16_t *dst_sc) {
     const int D = e->D;
     if (e->use_w8a16) {
         if (e->ksplit > 1) {
             kd_quant_mat_f16_to_q8(src_f16, e->q8_tmp, dst_sc, D, D);
-            kd_pack_kn_i8(e->q8_tmp, (int8_t *)dst_w, D, e->ksplit);
+            kd_pack_kn_i8(e->q8_tmp, dst_w, D, e->ksplit);
         } else {
-            kd_quant_mat_f16_to_q8(src_f16, (int8_t *)dst_w, dst_sc, D, D);
+            kd_quant_mat_f16_to_q8(src_f16, (int8_t *)dst_w[0], dst_sc, D, D);
         }
     } else if (e->ksplit > 1) {
-        kd_pack_kn_f16(src_f16, (uint16_t *)dst_w, D, e->ksplit);
+        kd_pack_kn_f16(src_f16, dst_w, D, e->ksplit);
     } else {
-        memcpy(dst_w, src_f16, (size_t)D * D * 2);
+        memcpy(dst_w[0], src_f16, (size_t)D * D * 2);
     }
 }
 
-/* Read one Klein stream (9 stored matrices -> 13 AHWB buffers in `slot`) from open FILE* */
-static int kd_klein_read_stream(KdKlein *e, FILE *f, int slot, int sid, int is_dbl) {
-    const int D = e->D, fmt = e->fmt;
-    void *dst[13] = {0};
+/* A stream of the file (fp16, no LoRA) straight into a slot's 13 matrices, each cut into ksplit columns; base: where the stream begins */
+static int kd_klein_read_straight(KdKlein *e, const char *path, size_t base, void *const dst[13][4]) {
+    const size_t mat = (size_t)e->D * e->D * 2;
+    KdPart q[13];
     for (int i = 0; i < 13; i++) {
-        if (AHardwareBuffer_lock(e->wmem[slot][i].buf, AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN, -1, NULL, &dst[i]) != 0 || !dst[i]) {
-            for (int j = 0; j < i; j++) AHardwareBuffer_unlock(e->wmem[slot][j].buf, NULL);
+        q[i] = (KdPart){ base + (size_t)i * mat, mat, e->D, e->ksplit, { 0 } };
+        for (int p = 0; p < e->ksplit; p++) q[i].dst[p] = dst[i][p];
+    }
+    return kd_read_parts(path, q, 13);
+}
+
+/* The next matrix [N, D] of the file as fp16 rows in unp_tmp */
+static int kd_klein_next_mat(KdKlein *e, FILE *f, const char *path, int N) {
+    const size_t bytes = kd_wbytes((size_t)N * e->D, e->fmt);
+    const off_t at = ftello(f);
+    const KdPart q = { (size_t)at, bytes, e->fmt == 0 ? e->D : 0, 1, { e->fmt == 0 ? (void *)e->unp_tmp : (void *)e->raw_mat } };
+    if (at < 0 || kd_read_parts(path, &q, 1) || fseeko(f, at + (off_t)bytes, SEEK_SET)) return -1;
+    if (e->fmt) kd_unpack_mat_f16_mt(e->raw_mat, e->unp_tmp, N, e->D, e->fmt);
+    return 0;
+}
+
+static void kd_klein_drop_weights(KdKlein *e, int s0, int s1) {
+    for (int s = s0; s < s1; s++) for (int i = 0; i < 13; i++) for (int p = 0; p < 4; p++) ahwb_free(&e->api, &e->wmem[s][i][p]);
+}
+/* The buffers of slots s0 .. s1 for the ksplit in force, all or none */
+static int kd_klein_take_weights(KdKlein *e, int s0, int s1) {
+    const size_t col = (size_t)e->D * e->D * (e->use_w8a16 ? 1u : 2u) / (size_t)e->ksplit;
+    for (int s = s0; s < s1; s++) for (int i = 0; i < 13; i++) for (int p = 0; p < e->ksplit; p++)
+        if (ahwb_alloc(&e->api, e->createAHWB, &e->wmem[s][i][p], col) != 0) { kd_klein_drop_weights(e, s0, s1); return -3; }
+    for (int s = s0; s < s1; s++) e->loaded_blk[s] = -1;
+    return 0;
+}
+
+/* Read one Klein stream (9 stored matrices -> 13 AHWB buffers in `slot`) from open FILE* */
+static int kd_klein_read_stream(KdKlein *e, FILE *f, const char *path, size_t base, int slot, int sid, int is_dbl) {
+    const int D = e->D, fmt = e->fmt;
+    void *dst[13][4] = {{0}};
+    const int ks = e->ksplit;
+    for (int i = 0; i < 13 * ks; i++) {
+        if (kd_lock(&e->wmem[slot][i / ks][i % ks], AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN, &dst[i / ks][i % ks]) != 0 || !dst[i / ks][i % ks]) {
+            for (int j = 0; j < i; j++) kd_unlock(&e->wmem[slot][j / ks][j % ks]);
             return -2;
         }
     }
     int err = 0;
-    const size_t b_dd = kd_wbytes((size_t)D * D, fmt);
-    const size_t b_3dd = kd_wbytes((size_t)3 * D * D, fmt);
     const KdKleinLora *lora = kd_klein_lora_has_stream(e->lora, sid) ? e->lora : NULL;
     double lora_ms = 0.0;
     #define KD_KL_LORA(mat_idx, wptr, nrows, koff, klen) do { \
@@ -591,37 +736,37 @@ static int kd_klein_read_stream(KdKlein *e, FILE *f, int slot, int sid, int is_d
         } \
     } while (0)
 
+    if (fmt == 0 && !lora && !e->use_w8a16) err = kd_klein_read_straight(e, path, base, dst);
+    else {
+    if (fseeko(f, (off_t)base, SEEK_SET)) err = -1;
     /* 0..3: wq, wk, wv, wo [D, D] */
     for (int m = 0; m < 4 && !err; m++) {
-        if (fread(e->raw_mat, 1, b_dd, f) != b_dd) { err = -1; break; }
-        kd_unpack_mat_f16_mt(e->raw_mat, e->unp_tmp, D, D, fmt);
+        if (kd_klein_next_mat(e, f, path, D)) { err = -1; break; }
         KD_KL_LORA(m, e->unp_tmp, D, 0, D);
         kd_klein_store_mat(e, e->unp_tmp, dst[m], e->wsc[slot][m]);
     }
     /* 4: w_gate [3*D, D] -> dst[4..6] */
     if (!err) {
-        if (fread(e->raw_mat, 1, b_3dd, f) != b_3dd) err = -1;
+        if (kd_klein_next_mat(e, f, path, 3 * D)) err = -1;
         else {
-            kd_unpack_mat_f16_mt(e->raw_mat, e->unp_tmp, 3 * D, D, fmt);
             KD_KL_LORA(4, e->unp_tmp, 3 * D, 0, D);
             for (int c = 0; c < 3; c++) kd_klein_store_mat(e, e->unp_tmp + (size_t)c * D * D, dst[4 + c], e->wsc[slot][4 + c]);
         }
     }
     /* 5: w_up [3*D, D] -> dst[7..9] */
     if (!err) {
-        if (fread(e->raw_mat, 1, b_3dd, f) != b_3dd) err = -1;
+        if (kd_klein_next_mat(e, f, path, 3 * D)) err = -1;
         else {
-            kd_unpack_mat_f16_mt(e->raw_mat, e->unp_tmp, 3 * D, D, fmt);
             KD_KL_LORA(5, e->unp_tmp, 3 * D, 0, D);
             for (int c = 0; c < 3; c++) kd_klein_store_mat(e, e->unp_tmp + (size_t)c * D * D, dst[7 + c], e->wsc[slot][7 + c]);
         }
     }
     /* 6..8: w_down0..2 [D, D] -> dst[10..12] (K-split 3 chunks of [D, 3*D]) */
     for (int c = 0; c < 3 && !err; c++) {
-        if (fread(e->raw_mat, 1, b_dd, f) != b_dd) { err = -1; break; }
-        kd_unpack_mat_f16_mt(e->raw_mat, e->unp_tmp, D, D, fmt);
+        if (kd_klein_next_mat(e, f, path, D)) { err = -1; break; }
         KD_KL_LORA(6, e->unp_tmp, D, c * D, D);
         kd_klein_store_mat(e, e->unp_tmp, dst[10 + c], e->wsc[slot][10 + c]);
+    }
     }
     #undef KD_KL_LORA
     if (!err && lora) {
@@ -629,20 +774,21 @@ static int kd_klein_read_stream(KdKlein *e, FILE *f, int slot, int sid, int is_d
         else        e->step_lora_sng_ms += lora_ms;
         e->step_lora_streams++;
     }
-    for (int i = 0; i < 13; i++) AHardwareBuffer_unlock(e->wmem[slot][i].buf, NULL);
+    for (int i = 0; i < 13 * ks; i++) kd_unlock(&e->wmem[slot][i / ks][i % ks]);
     return err;
 }
 
-static int kd_klein_load_double(KdKlein *e, int blk) {
+static int kd_klein_load_double(KdKlein *e, int blk, int base) {
+    if (e->slots == 4 && e->loaded_blk[base] == -100 - blk && e->loaded_blk[base + 1] == -200 - blk) return 0;
     char path[640];
     snprintf(path, sizeof(path), "%s/weights_b%d.f16", e->wdir[0] ? e->wdir : e->dir, blk);
     FILE *f = fopen(path, "rb");
     if (!f) { LOGE("klein open failed: %s", path); return -1; }
-    int err = kd_klein_read_stream(e, f, 0, blk * 2 + 0, 1);
-    if (!err) err = kd_klein_read_stream(e, f, 1, blk * 2 + 1, 1);
+    int err = kd_klein_read_stream(e, f, path, 0, base, blk * 2 + 0, 1);
+    if (!err) err = kd_klein_read_stream(e, f, path, kd_wbytes((size_t)13 * e->D * e->D, e->fmt), base + 1, blk * 2 + 1, 1);
     fclose(f);
-    e->loaded_blk[0] = err ? -1 : -100 - blk;
-    e->loaded_blk[1] = err ? -1 : -200 - blk;
+    e->loaded_blk[base] = err ? -1 : -100 - blk;
+    e->loaded_blk[base + 1] = err ? -1 : -200 - blk;
     return err;
 }
 
@@ -652,7 +798,7 @@ static int kd_klein_load_single(KdKlein *e, int blk, int slot) {
     snprintf(path, sizeof(path), "%s/weights_b%d.f16", e->wdir[0] ? e->wdir : e->dir, blk);
     FILE *f = fopen(path, "rb");
     if (!f) { LOGE("klein open failed: %s", path); return -1; }
-    int err = kd_klein_read_stream(e, f, slot, 2 * e->nd + (blk - e->nd), 0);
+    int err = kd_klein_read_stream(e, f, path, 0, slot, 2 * e->nd + (blk - e->nd), 0);
     fclose(f);
     e->loaded_blk[slot] = err ? -1 : blk;
     return err;
@@ -661,13 +807,32 @@ static int kd_klein_load_single(KdKlein *e, int blk, int slot) {
 typedef struct { KdKlein *e; int blk, slot, err; } KdKleinPfArg;
 static void *kd_klein_pf_fn(void *a_) {
     KdKleinPfArg *a = (KdKleinPfArg *)a_;
-    a->err = kd_klein_load_single(a->e, a->blk, a->slot);
+    a->err = a->blk < a->e->nd ? kd_klein_load_double(a->e, a->blk, a->slot) : kd_klein_load_single(a->e, a->blk, a->slot);      /* a double block: the pair from slot on */
     return NULL;
 }
 
 enum { KD_KLEIN_G_D1T = 0, KD_KLEIN_G_D1I = 1, KD_KLEIN_G_D2 = 2, KD_KLEIN_G_S = 3 };
+enum { KD_KR_QT, KD_KR_QI, KD_KR_QL, KD_KR_OT, KD_KR_OI, KD_KR_OL, KD_KR_N };      /* t: the text's rows, i: the picture's, l: both */
+/* The runs graph i's M rows go in: the outputs' rows in equal pieces */
+static int kd_kr_cuts(KdKlein *e, int i, int M) {
+    const int most = i < KD_KR_OT ? 0 : kd_read_knob(e->dir, "KD_KOC", kd_is61(&e->api) ? 4352 : 0);
+    int c = 1;
+    if (most > 0) while (M > most * c || M % c) if (++c > 8) return 1;
+    return c;
+}
+static void kd_klein_free_rows(KdKlein *e) {
+    kd_exec_drop();
+    kd_heads_close(&e->hd);
+    for (int i = 0; i < KD_KR_N; i++) {
+        if (e->cmp_r[i]) e->api.Compilation_free(e->cmp_r[i]);
+        if (e->mdl_r[i]) e->api.Model_free(e->mdl_r[i]);
+        e->cmp_r[i] = NULL; e->mdl_r[i] = NULL;
+    }
+    e->r_MT = e->r_MI = 0;
+}
 
 static void kd_klein_free_act(KdKlein *e) {
+    kd_exec_drop();
     for (int s = 0; s < 2; s++) {
         ahwb_free(&e->api, &e->xt_mem[s]);
         ahwb_free(&e->api, &e->xi_mem[s]);
@@ -679,15 +844,18 @@ static void kd_klein_free_act(KdKlein *e) {
     ahwb_free(&e->api, &e->qi_mem);   ahwb_free(&e->api, &e->ki_mem);   ahwb_free(&e->api, &e->vi_mem);
     ahwb_free(&e->api, &e->kj_mem);   ahwb_free(&e->api, &e->vj_mem);
     ahwb_free(&e->api, &e->cos_mem);  ahwb_free(&e->api, &e->sin_mem);  ahwb_free(&e->api, &e->mask_mem);
+    for (int i = 0; i < KD_KL_GROUPS; i++) {
+        for (int m = 0; m < 3; m++) { ahwb_free(&e->api, &e->gt[m][i]); ahwb_free(&e->api, &e->gi[m][i]); }
+    }
     e->alloc_MT = 0; e->alloc_MI = 0; e->rope_hash = 0;
 }
 
 static int kd_klein_compile_or_restore(
-    KdKlein *e, const char *cpath, int gkind, int MT, int MI,
+    KdKlein *e, const char *cpath, int gkind, int MT, int MI, int rows,
     NeuronModel **out_mdl, NeuronCompilation **out_cmp
 ) {
-    static const char *const gnames[4] = { "d1t", "d1i", "d2", "single" };
-    const char *gn = gnames[gkind & 3];
+    static const char *const gnames[2][7] = {{ "d1t", "d1i", "d2", "single" }, { "qkv-t", "qkv-i", "qkv", "out-t", "out-i", "out" }};
+    const char *gn = gnames[rows != 0][gkind];
     double t0 = now_ms();
     struct stat st;
     if (e->api.Model_restoreFromCompiledNetwork && stat(cpath, &st) == 0) {
@@ -715,7 +883,12 @@ static int kd_klein_compile_or_restore(
     t0 = now_ms();
     int r = 0, n_ops = 0;
     int32_t *op_codes = NULL;
-    if (gkind == KD_KLEIN_G_D1T)
+    const uint32_t D = (uint32_t)e->D, L = (uint32_t)(MT + MI);
+    if (rows) switch (gkind) {
+        case KD_KR_QT: case KD_KR_QI: case KD_KR_QL: { const uint32_t M = gkind == KD_KR_QT ? (uint32_t)MT : gkind == KD_KR_QI ? (uint32_t)MI : L; r = build_klein_d1_rows(&e->api, M, D, e->ksplit, M >= 2048 ? 4 : M >= 1024 ? 2 : 1, (uint32_t)e->hd.heads, out_mdl, &n_ops, &op_codes); break; }
+        default: { const int all = gkind == KD_KR_OT ? MT : gkind == KD_KR_OI ? MI : (int)L; const uint32_t M = (uint32_t)(all / kd_kr_cuts(e, gkind, all)); const int most = kd_read_knob(e->dir, "KD_KPO", kd_is61(&e->api) ? 1 : 4), P = M >= 2048 ? 4 : M >= 1024 ? 2 : 1; r = build_klein_out_rows(&e->api, M, D, e->ksplit, P < most ? P : most, (uint32_t)e->hd.heads, gkind == KD_KR_OL, out_mdl, &n_ops, &op_codes); }
+    }
+    else if (gkind == KD_KLEIN_G_D1T)
         r = build_klein_d1_model(&e->api, (uint32_t)MT, (uint32_t)e->D, e->ksplit, e->use_w8a16, out_mdl, &n_ops, &op_codes);
     else if (gkind == KD_KLEIN_G_D1I)
         r = build_klein_d1_model(&e->api, (uint32_t)MI, (uint32_t)e->D, e->ksplit, e->use_w8a16, out_mdl, &n_ops, &op_codes);
@@ -734,9 +907,10 @@ static int kd_klein_compile_or_restore(
         char ostr[16]; snprintf(ostr, sizeof(ostr), "--opt %d", e->opt_level);
         e->api.Compilation_setOptimizationString(*out_cmp, ostr);
     }
-    if (!r) r = e->api.Compilation_finish(*out_cmp);
+    if (!r && e->api.Compilation_setOptimizationHint && rows) e->api.Compilation_setOptimizationHint(*out_cmp, 1);
+    if (!r) r = kd_finish(&e->api, *out_cmp);
     if (r) {
-        LOGE("klein %s compile failed MT=%d MI=%d opt=%d rc=%d (%.0f ms)", gn, MT, MI, e->opt_level, r, now_ms() - t0);
+        LOGE("klein %s compile failed MT=%d MI=%d rows=%d opt=%d rc=%d (%.0f ms)", gn, MT, MI, rows, e->opt_level, r, now_ms() - t0);
         if (*out_cmp) { e->api.Compilation_free(*out_cmp); *out_cmp = NULL; }
         if (*out_mdl) { e->api.Model_free(*out_mdl); *out_mdl = NULL; }
         return r;
@@ -748,13 +922,44 @@ static int kd_klein_compile_or_restore(
         if (cbuf && e->api.Compilation_storeCompiledNetwork(*out_cmp, cbuf, csz) == 0) {
             int wr = kd_write_file_atomic(cpath, cbuf, csz);
             if (wr != 0) LOGI("klein %s cache write failed rc=%d (%s)", gn, wr, cpath);
+            /* the graph as the kept form gives it: it runs as one opened from the disk does, without what the compiler holds */
+            NeuronModel *km = NULL;
+            NeuronCompilation *kc = NULL;
+            if (rows && e->api.Model_restoreFromCompiledNetwork && e->api.Model_restoreFromCompiledNetwork(&km, &kc, cbuf, csz) == 0 && km && kc) {
+                e->api.Compilation_free(*out_cmp); e->api.Model_free(*out_mdl);
+                *out_cmp = kc; *out_mdl = km;
+            } else {
+                if (kc) e->api.Compilation_free(kc);
+                if (km) e->api.Model_free(km);
+            }
         }
         free(cbuf);
     }
-    LOGI("klein %s compile MT=%d MI=%d opt=%d in %.2fs (cache %.1f KB)", gn, MT, MI, e->opt_level, (now_ms() - t0) / 1e3, csz / 1024.0);
+    LOGI("klein %s compile MT=%d MI=%d rows=%d opt=%d in %.2fs (cache %.1f KB)", gn, MT, MI, rows, e->opt_level, (now_ms() - t0) / 1e3, csz / 1024.0);
     return 0;
 }
 
+static int kd_klein_act(KdKlein *e, int MT, int MI);
+/* The small graphs for these rows, all or none */
+static int kd_klein_ensure_rows(KdKlein *e, int MT, int MI) {
+    const int L = MT + MI;
+    if (e->r_MT == MT && e->r_MI == MI) return kd_klein_act(e, MT, MI);
+    kd_klein_free_rows(e);
+    if (MI < 1024) return -1;
+    const int rh = kd_heads_open(&e->hd, &e->api, e->createAHWB, e->dir, "kd_klein", "_v6.bin", e->l1_kb, L, e->D / 128, e->nb);
+    if (rh) return rh;
+    for (int i = 0; i < KD_KR_N; i++) {
+        char cp[640], size[48];
+        const int m = i == KD_KR_QT || i == KD_KR_OT ? MT : i == KD_KR_QI || i == KD_KR_OI ? MI : L;
+        snprintf(size, sizeof(size), "%s_m%d_a%d", i < KD_KR_OT ? "q" : i == KD_KR_OL ? "o" : "od", m / kd_kr_cuts(e, i, m), e->hd.heads);
+        snprintf(cp, sizeof(cp), "%s/kd_klein_%s_l1%u_k%d_r_%s_d%d_v6.bin", e->dir, e->api.mdla_tag, e->l1_kb, e->ksplit, size, e->D);
+        const int r = kd_klein_compile_or_restore(e, cp, i, MT, MI, 1, &e->mdl_r[i], &e->cmp_r[i]);
+        if (r) { kd_klein_free_rows(e); return r; }
+        kd_from(e->cmp_r[i], cp);
+    }
+    e->r_MT = MT; e->r_MI = MI;
+    return kd_klein_act(e, MT, MI);
+}
 static int kd_klein_ensure_graphs(KdKlein *e, int MT, int MI) {
     const int L = MT + MI;
     if (e->cmp_d1t && e->cmp_d1i && e->cmp_d2 && e->cmp_s &&
@@ -777,34 +982,26 @@ static int kd_klein_ensure_graphs(KdKlein *e, int MT, int MI) {
         e->api.Model_free(e->mdl_s); e->mdl_s = NULL;
     }
 
-    const char *pstr = e->use_w8a16 ? "w8a16" : "fp16";
-    char cp[640];
-    int r = 0;
-    if (!e->cmp_d1t) {
-        snprintf(cp, sizeof(cp), "%s/kd_klein_d1_%s_l1%u_k%d_o%d_%s_m%d_d%d_v3.bin",
-                 e->dir, e->api.mdla_tag, e->l1_kb, e->ksplit, e->opt_level, pstr, MT, e->D);
-        r = kd_klein_compile_or_restore(e, cp, KD_KLEIN_G_D1T, MT, MI, &e->mdl_d1t, &e->cmp_d1t);
-        if (r) return r;
-    }
-    if (!e->cmp_d1i) {
-        snprintf(cp, sizeof(cp), "%s/kd_klein_d1_%s_l1%u_k%d_o%d_%s_m%d_d%d_v3.bin",
-                 e->dir, e->api.mdla_tag, e->l1_kb, e->ksplit, e->opt_level, pstr, MI, e->D);
-        r = kd_klein_compile_or_restore(e, cp, KD_KLEIN_G_D1I, MT, MI, &e->mdl_d1i, &e->cmp_d1i);
-        if (r) return r;
-    }
-    if (!e->cmp_d2) {
-        snprintf(cp, sizeof(cp), "%s/kd_klein_d2_%s_l1%u_k%d_o%d_%s_t%d_i%d_d%d_v3.bin",
-                 e->dir, e->api.mdla_tag, e->l1_kb, e->ksplit, e->opt_level, pstr, MT, MI, e->D);
-        r = kd_klein_compile_or_restore(e, cp, KD_KLEIN_G_D2, MT, MI, &e->mdl_d2, &e->cmp_d2);
-        if (r) return r;
-    }
-    if (!e->cmp_s) {
-        snprintf(cp, sizeof(cp), "%s/kd_klein_s_%s_l1%u_k%d_o%d_%s_l%d_d%d_v3.bin",
-                 e->dir, e->api.mdla_tag, e->l1_kb, e->ksplit, e->opt_level, pstr, L, e->D);
-        r = kd_klein_compile_or_restore(e, cp, KD_KLEIN_G_S, MT, MI, &e->mdl_s, &e->cmp_s);
+    struct { int kind; NeuronModel **m; NeuronCompilation **c; } g[4] = {{KD_KLEIN_G_D1T, &e->mdl_d1t, &e->cmp_d1t}, {KD_KLEIN_G_D1I, &e->mdl_d1i, &e->cmp_d1i}, {KD_KLEIN_G_D2, &e->mdl_d2, &e->cmp_d2}, {KD_KLEIN_G_S, &e->mdl_s, &e->cmp_s}};
+    for (int i = 0; i < 4; i++) {
+        if (*g[i].c) continue;
+        char cp[640], size[48];
+        if (g[i].kind == KD_KLEIN_G_D2) snprintf(size, sizeof(size), "d2_t%d_i%d", MT, MI);
+        else if (g[i].kind == KD_KLEIN_G_S) snprintf(size, sizeof(size), "s_l%d", L);
+        else snprintf(size, sizeof(size), "d1_m%d", g[i].kind == KD_KLEIN_G_D1T ? MT : MI);
+        snprintf(cp, sizeof(cp), "%s/kd_klein_%s_l1%u_k%d_o%d_%s_%s_d%d_v6.bin", e->dir, e->api.mdla_tag, e->l1_kb, e->ksplit, e->opt_level, e->use_w8a16 ? "w8a16" : "fp16", size, e->D);
+        const int r = kd_klein_compile_or_restore(e, cp, g[i].kind, MT, MI, 0, g[i].m, g[i].c);
         if (r) return r;
     }
 
+    if (kd_klein_act(e, MT, MI)) return -3;
+    e->cur_MT = MT; e->cur_MI = MI; e->cur_L = L;
+    return 0;
+}
+
+/* The buffers between the graphs */
+static int kd_klein_act(KdKlein *e, int MT, int MI) {
+    const int L = MT + MI;
     if (e->alloc_MT != MT || e->alloc_MI != MI) {
         kd_klein_free_act(e);
         const size_t D = (size_t)e->D;
@@ -816,6 +1013,12 @@ static int kd_klein_ensure_graphs(KdKlein *e, int MT, int MI) {
             ahwb_alloc(&e->api, e->createAHWB, &e->sint_mem,  (size_t)MT * 64 * 2) != 0 ||
             ahwb_alloc(&e->api, e->createAHWB, &e->cosi_mem,  (size_t)MI * 64 * 2) != 0 ||
             ahwb_alloc(&e->api, e->createAHWB, &e->sini_mem,  (size_t)MI * 64 * 2) != 0 ||
+            ahwb_alloc(&e->api, e->createAHWB, &e->xmem[0],   (size_t)L  * D * 2) != 0 ||
+            ahwb_alloc(&e->api, e->createAHWB, &e->xmem[1],   (size_t)L  * D * 2) != 0 ||
+            ahwb_alloc(&e->api, e->createAHWB, &e->cos_mem,   (size_t)L  * 64 * 2) != 0 ||
+            ahwb_alloc(&e->api, e->createAHWB, &e->sin_mem,   (size_t)L  * 64 * 2) != 0 ||
+            ahwb_alloc(&e->api, e->createAHWB, &e->mask_mem,  (size_t)L  * 2) != 0 ||
+            (!e->rows && (
             ahwb_alloc(&e->api, e->createAHWB, &e->qt_mem,    (size_t)MT * D * 2) != 0 ||
             ahwb_alloc(&e->api, e->createAHWB, &e->kt_mem,    (size_t)MT * D * 2) != 0 ||
             ahwb_alloc(&e->api, e->createAHWB, &e->vt_mem,    (size_t)MT * D * 2) != 0 ||
@@ -823,25 +1026,24 @@ static int kd_klein_ensure_graphs(KdKlein *e, int MT, int MI) {
             ahwb_alloc(&e->api, e->createAHWB, &e->ki_mem,    (size_t)MI * D * 2) != 0 ||
             ahwb_alloc(&e->api, e->createAHWB, &e->vi_mem,    (size_t)MI * D * 2) != 0 ||
             ahwb_alloc(&e->api, e->createAHWB, &e->kj_mem,    (size_t)L  * D * 2) != 0 ||
-            ahwb_alloc(&e->api, e->createAHWB, &e->vj_mem,    (size_t)L  * D * 2) != 0 ||
-            ahwb_alloc(&e->api, e->createAHWB, &e->xmem[0],   (size_t)L  * D * 2) != 0 ||
-            ahwb_alloc(&e->api, e->createAHWB, &e->xmem[1],   (size_t)L  * D * 2) != 0 ||
-            ahwb_alloc(&e->api, e->createAHWB, &e->cos_mem,   (size_t)L  * 64 * 2) != 0 ||
-            ahwb_alloc(&e->api, e->createAHWB, &e->sin_mem,   (size_t)L  * 64 * 2) != 0 ||
-            ahwb_alloc(&e->api, e->createAHWB, &e->mask_mem,  (size_t)L  * 2) != 0) {
+            ahwb_alloc(&e->api, e->createAHWB, &e->vj_mem,    (size_t)L  * D * 2) != 0))) {
             kd_klein_free_act(e);
             return -3;
         }
+        for (int i = 0; e->rows && i < e->hd.groups; i++) for (int m = 0; m < 3; m++)
+            if (ahwb_alloc(&e->api, e->createAHWB, &e->gt[m][i], (size_t)MT * e->hd.heads * 256) || ahwb_alloc(&e->api, e->createAHWB, &e->gi[m][i], (size_t)MI * e->hd.heads * 256)) { kd_klein_free_act(e); return -3; }
         e->alloc_MT = MT; e->alloc_MI = MI; e->rope_hash = 0;
     }
-    e->cur_MT = MT; e->cur_MI = MI; e->cur_L = L;
     return 0;
 }
 
 static void kd_klein_free(KdKlein *e) {
     if (!e) return;
-    for (int s = 0; s < 2; s++) {
-        for (int i = 0; i < 13; i++) { ahwb_free(&e->api, &e->wmem[s][i]); free(e->wsc[s][i]); }
+    kd_exec_drop(); g_heap = 0;
+    kd_klein_drop_weights(e, 0, 4);
+    kd_klein_free_rows(e);
+    for (int s = 0; s < 4; s++) {
+        for (int i = 0; i < 13; i++) free(e->wsc[s][i]);
     }
     kd_klein_free_act(e);
     if (e->cmp_d1t) e->api.Compilation_free(e->cmp_d1t);
@@ -862,9 +1064,11 @@ static KdKlein *kd_klein_open_impl(const char *dir, const char *wdir, int nb, in
     kd_vdec_mdla_drop();
     KdKlein *e = calloc(1, sizeof(*e));
     if (!e) return NULL;
-    e->loaded_blk[0] = -1; e->loaded_blk[1] = -1;
+    for (int s = 0; s < 4; s++) e->loaded_blk[s] = -1;
     snprintf(e->dir, sizeof(e->dir), "%s", dir);
     snprintf(e->wdir, sizeof(e->wdir), "%s", wdir ? wdir : "");
+
+    kd_forget_old(e->dir, "kd_klein_", "_v6.bin");
 
     /* Parse klein.txt: "klein <nd> <ns> <D>" */
     {
@@ -881,6 +1085,7 @@ static KdKlein *kd_klein_open_impl(const char *dir, const char *wdir, int nb, in
     if (neuron_api_load(&e->api) != 0 || !e->api.mdla) {
         LOGE("klein neuron_api_load failed"); free(e); return NULL;
     }
+    kd_exec_drop(); g_keep = kd_read_knob(e->dir, "KD_KEEP", 0); g_heap = kd_heap_there(&e->api, e->dir);
     e->createAHWB = (CreateFromAHWB_t)dlsym(e->api.lib, "NeuronMemory_createFromAHardwareBuffer");
     if (!e->createAHWB) { LOGE("klein missing createFromAHWB"); free(e); return NULL; }
 
@@ -931,33 +1136,30 @@ static KdKlein *kd_klein_open_impl(const char *dir, const char *wdir, int nb, in
     if (e->fmt == 3 && kd_read_knob(e->dir, "KD_W8A16", 0) != 0) {
         e->use_w8a16 = kd_probe_w8a16_bmm(&e->api, e->l1_kb);
     }
-    const size_t mat_b = (size_t)e->D * e->D * (e->use_w8a16 ? 1u : 2u);
-    for (int s = 0; s < 2; s++) {
-        for (int i = 0; i < 13; i++) {
-            if (ahwb_alloc(&e->api, e->createAHWB, &e->wmem[s][i], mat_b) != 0) {
-                LOGE("klein wmem[%d][%d] alloc failed", s, i); kd_klein_free(e); return NULL;
-            }
-            if (e->use_w8a16) {
-                e->wsc[s][i] = calloc((size_t)e->D, 2);
-                if (!e->wsc[s][i]) { kd_klein_free(e); return NULL; }
-            }
-        }
+    e->rows = !e->use_w8a16 && e->l1_kb >= 4096 && e->D % 1024 == 0 && e->D / 1024 <= 4 && kd_read_knob(e->dir, "KD_ROWS", kd_parts_known(&e->api) || kd_is55(&e->api) || (kd_is61(&e->api) && e->D == 3072));
+    if (e->rows) e->ksplit = kd_read_knob(e->dir, "KD_KSR", kd_is61(&e->api) && e->D == 3072 ? 2 : e->D / 1024);
+    if (kd_klein_take_weights(e, 0, 2)) { LOGE("klein: no memory for the weights"); kd_klein_free(e); return NULL; }
+    for (int s = 0; e->use_w8a16 && s < 2; s++) for (int i = 0; i < 13; i++) {
+        e->wsc[s][i] = calloc((size_t)e->D, 2);
+        if (!e->wsc[s][i]) { kd_klein_free(e); return NULL; }
     }
+    e->slots = 2;
+    if (e->rows && e->single_prefetch && read_mem_avail_mb() > kd_read_knob(e->dir, "KD_SLOTS_MB", 3500) && kd_klein_take_weights(e, 2, 4) == 0) e->slots = 4;
     e->raw_mat = malloc(kd_wbytes((size_t)3 * e->D * e->D, e->fmt));
     e->unp_tmp = malloc((size_t)3 * e->D * e->D * 2);
     if (e->use_w8a16) e->q8_tmp = malloc((size_t)e->D * e->D);
     if (!e->raw_mat || !e->unp_tmp || (e->use_w8a16 && !e->q8_tmp)) { kd_klein_free(e); return NULL; }
 
-    LOGI("klein open OK: %d blocks (nd=%d ns=%d) D=%d fmt=%s path=%s ksplit=%d opt=%d diag=%d sanity=%d prefetch=%d %s L1=%u KB | avail=%lld MB rss=%lld MB",
+    LOGI("klein open OK: %d blocks (nd=%d ns=%d) D=%d fmt=%s path=%s ksplit=%d opt=%d diag=%d sanity=%d prefetch=%d slots=%d %s L1=%u KB | avail=%lld MB rss=%lld MB",
          e->nb, e->nd, e->nb - e->nd, e->D, e->fmt == 1 ? "q8" : e->fmt == 2 ? "q4" : e->fmt == 3 ? "i8" : "fp16",
-         e->use_w8a16 ? "w8a16" : "fp16", e->ksplit, e->opt_level, e->diag, e->sanity, e->single_prefetch, e->api.mdla_tag,
+         e->use_w8a16 ? "w8a16" : "fp16", e->ksplit, e->opt_level, e->diag, e->sanity, e->single_prefetch, e->slots, e->api.mdla_tag,
          e->l1_kb, read_mem_avail_mb(), read_rss_mb());
     return e;
 }
 
 static void kd_klein_diag_quads(const char *tag, int blk, AhwbMem *m, int row_off, int rows, int cols) {
     void *p = NULL;
-    if (AHardwareBuffer_lock(m->buf, AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN, -1, NULL, &p) != 0 || !p) return;
+    if (kd_lock(m, AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN, &p) != 0 || !p) return;
     const uint16_t *x = (const uint16_t *)p + (size_t)row_off * cols;
     double rms[4] = {0}, mx[4] = {0};
     int nan_c[4] = {0};
@@ -980,7 +1182,7 @@ static void kd_klein_diag_quads(const char *tag, int blk, AhwbMem *m, int row_of
         }
         rms[q] = cnt ? sqrt(s2 / (double)cnt) : 0.0;
     }
-    AHardwareBuffer_unlock(m->buf, NULL);
+    kd_unlock(m);
     LOGI("DIAG %s b%d: Q0(rms=%.4f max=%.3f nan=%d) Q1(rms=%.4f max=%.3f nan=%d) Q2(rms=%.4f max=%.3f nan=%d) Q3(rms=%.4f max=%.3f nan=%d)",
          tag, blk, rms[0], mx[0], nan_c[0], rms[1], mx[1], nan_c[1], rms[2], mx[2], nan_c[2], rms[3], mx[3], nan_c[3]);
 }
@@ -995,8 +1197,6 @@ static int kd_klein_run_d1(
     const int D = e->D;
     const size_t x_b = (size_t)M * D * 2;
     const size_t r_b = (size_t)M * 64 * 2;
-    const size_t full_b = (size_t)D * D * (e->use_w8a16 ? 1u : 2u);
-    const size_t part_b = full_b / (size_t)e->ksplit;
     NeuronExecution *exe = NULL;
     int err = e->api.Execution_create(cmp, &exe);
     if (!err && e->api.Execution_setBoostHint) e->api.Execution_setBoostHint(exe, 100);
@@ -1011,7 +1211,7 @@ static int kd_klein_run_d1(
     if (!err) err = e->api.Execution_setInput(exe, idx++, NULL, kn, 128 * 2);
     for (int k = 0; k < 3 && !err; k++) {
         for (int p = 0; p < e->ksplit && !err; p++) {
-            err = e->api.Execution_setInputFromMemory(exe, idx++, NULL, e->wmem[s][k].mem, (size_t)p * part_b, part_b);
+            err = e->api.Execution_setInputFromMemory(exe, idx++, NULL, e->wmem[s][k][p].mem, 0, e->wmem[s][k][p].bytes);
         }
     }
     if (e->use_w8a16) {
@@ -1031,12 +1231,12 @@ static int kd_klein_run_d1(
 /* Join per-head [H, MT, 128] + [H, MI, 128] -> [H, L, 128] on CPU (avoids asymmetric axis=1 CONCAT on MDLA) */
 static int kd_klein_join_kv(AhwbMem *mt_m, AhwbMem *mi_m, AhwbMem *mj_m, int H, int MT, int MI) {
     void *pt = NULL, *pi = NULL, *pj = NULL;
-    if (AHardwareBuffer_lock(mt_m->buf, AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN, -1, NULL, &pt) != 0 || !pt) return -3;
-    if (AHardwareBuffer_lock(mi_m->buf, AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN, -1, NULL, &pi) != 0 || !pi) {
-        AHardwareBuffer_unlock(mt_m->buf, NULL); return -3;
+    if (kd_lock(mt_m, AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN, &pt) != 0 || !pt) return -3;
+    if (kd_lock(mi_m, AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN, &pi) != 0 || !pi) {
+        kd_unlock(mt_m); return -3;
     }
-    if (AHardwareBuffer_lock(mj_m->buf, AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN, -1, NULL, &pj) != 0 || !pj) {
-        AHardwareBuffer_unlock(mi_m->buf, NULL); AHardwareBuffer_unlock(mt_m->buf, NULL); return -3;
+    if (kd_lock(mj_m, AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN, &pj) != 0 || !pj) {
+        kd_unlock(mi_m); kd_unlock(mt_m); return -3;
     }
     const size_t tb = (size_t)MT * 128 * 2, ib = (size_t)MI * 128 * 2, jb = tb + ib;
     const uint8_t *st = (const uint8_t *)pt, *si = (const uint8_t *)pi;
@@ -1045,10 +1245,72 @@ static int kd_klein_join_kv(AhwbMem *mt_m, AhwbMem *mi_m, AhwbMem *mj_m, int H, 
         memcpy(dj + (size_t)h * jb,      st + (size_t)h * tb, tb);
         memcpy(dj + (size_t)h * jb + tb, si + (size_t)h * ib, ib);
     }
-    AHardwareBuffer_unlock(mj_m->buf, NULL);
-    AHardwareBuffer_unlock(mi_m->buf, NULL);
-    AHardwareBuffer_unlock(mt_m->buf, NULL);
+    kd_unlock(mj_m);
+    kd_unlock(mi_m);
+    kd_unlock(mt_m);
     return 0;
+}
+
+/* One run of a graph: its inputs in order, then its outputs. Everything of the NPU's runtime in one thread */
+typedef struct { KdKlein *e; int graph, in, out; KdBind i[72], o[3 * KD_HD_GROUPS]; } KdRun;
+static KdRun kd_run_new(KdKlein *e, int graph) { KdRun r; r.e = e; r.graph = graph; r.in = r.out = 0; return r; }
+static void kd_run_mem(KdRun *r, const AhwbMem *m, size_t off, size_t bytes) { r->i[r->in++] = kd_mem_at(m, off, bytes); }
+static void kd_run_vec(KdRun *r, const uint16_t *v, int n) { r->i[r->in++] = kd_vals(v, n); }
+static void kd_run_w(KdRun *r, int slot, int first, int n) {
+    for (int i = first; i < first + n; i++) for (int p = 0; p < r->e->ksplit; p++) kd_run_mem(r, &r->e->wmem[slot][i][p], 0, r->e->wmem[slot][i][p].bytes);
+}
+static void kd_run_out(KdRun *r, const AhwbMem *m, size_t bytes) { r->o[r->out++] = kd_mem(m, bytes); }
+static int kd_run_go(KdRun *r, double *ms) {
+    static const char *const names[] = {"klein g0", "klein g1", "klein g2", "klein g3", "klein g4", "klein g5", "klein g6", "klein g7"};
+    return kd_exec(&r->e->api, r->e->cmp_r[r->graph], names[r->graph & 7], r->i, r->in, r->o, r->out, ms);
+}
+/* A run that failed is made once more from the start */
+static int kd_run_again(int err, int *tries, const char *what) {
+    if (!err || *tries) return 0;
+    LOGE("klein %s failed rc=%d, once more", what, err);
+    return ++*tries;
+}
+/* The queries, keys and values of M rows (graph KD_KR_Q*), the weights of slot; v: scale, shift; nrm: the two norms */
+static int kd_rows_run_qkv(KdKlein *e, int graph, int slot, int M, const AhwbMem *x, const AhwbMem *co, const AhwbMem *si, const uint16_t *sc, const uint16_t *sh, const uint16_t *nrm, const uint16_t *lns, AhwbMem (*g)[KD_KL_GROUPS], double *ms) {
+    const size_t b = (size_t)M * e->D * 2;
+    int tries = 0, err;
+    do {
+    KdRun r = kd_run_new(e, graph);
+    kd_run_mem(&r, x, 0, b); kd_run_mem(&r, co, 0, (size_t)M * 128); kd_run_mem(&r, si, 0, (size_t)M * 128);
+    kd_run_vec(&r, sc, e->D); kd_run_vec(&r, sh, e->D); kd_run_vec(&r, nrm, 128); kd_run_vec(&r, nrm + 128, 128);
+    kd_run_w(&r, slot, 0, 3); kd_run_vec(&r, lns, 1);
+    for (int m = 0; m < 3; m++) for (int i = 0; i < e->hd.groups; i++) kd_run_out(&r, &g[m][i], (size_t)M * e->hd.heads * 256);
+    err = kd_run_go(&r, ms);
+    } while (kd_run_again(err, &tries, "qkv"));
+    return err;
+}
+/* The rest of a block for M rows, the attention's rows from row at on; v: the graph's nv vectors */
+static int kd_rows_run_out(KdKlein *e, int graph, int slot, int M, int at, const AhwbMem *x, const uint16_t *const *v, int nv, const uint16_t *lns, const AhwbMem *y, double *ms) {
+    const int cuts = kd_kr_cuts(e, graph, M);
+    M /= cuts;
+    const size_t b = (size_t)M * e->D * 2, row = (size_t)e->hd.heads * 256;
+    int err = 0;
+    for (int c = 0; c < cuts && !err; c++) {
+    int tries = 0;
+    do {
+    KdRun r = kd_run_new(e, graph);
+    kd_run_mem(&r, x, (size_t)c * b, b);
+    for (int i = 0; i < e->hd.groups; i++) kd_run_mem(&r, &e->hd.ao[i], (size_t)(at + c * M) * row, (size_t)M * row);
+    for (int i = 0; i < nv; i++) kd_run_vec(&r, v[i], e->D);
+    kd_run_w(&r, slot, 3, 10); kd_run_vec(&r, lns, 1);
+    r.o[r.out++] = kd_mem_at(y, (size_t)c * b, b);
+    err = kd_run_go(&r, ms);
+    } while (kd_run_again(err, &tries, "out"));
+    }
+    return err;
+}
+/* The text's rows and the picture's of the queries (m 0), keys (1) or values (2), joined head by head */
+typedef struct { KdKlein *e; int m, err; } KdJoin;
+static void *kd_join_fn(void *a_) {
+    KdJoin *a = (KdJoin *)a_;
+    KdKlein *e = a->e;
+    for (int i = 0; i < e->hd.groups && !a->err; i++) a->err = kd_klein_join_kv(&e->gt[a->m][i], &e->gi[a->m][i], &e->hd.g[a->m][i], e->hd.heads, e->r_MT, e->r_MI);
+    return NULL;
 }
 
 static int kd_klein_step_impl(
@@ -1073,8 +1335,23 @@ static int kd_klein_step_impl(
     else if (Se > 128) MT = 256;
     else if (Se > 64)  MT = 128;
 
-    int MI = (N_valid + 3) & ~3;
-    if (MT + MI >= 1536) {
+    int MI = (N_valid + 3) & ~3, err = -1;
+    if (e->rows) {
+        /* the fewest rows more that cut into even parts of the queries */
+        const int add = kd_heads_pad(MT + MI, e->l1_kb);
+        if (add >= 0) err = kd_klein_ensure_rows(e, MT, MI + add);
+        if (!err) MI += add;
+        else {
+            LOGI("klein: %d + %d rows go through the graphs in one piece (%d)", MT, MI, err);
+            e->rows = 0;
+            e->ksplit = kd_klein_pick_ksplit(e->l1_kb);
+            e->slots = 2;
+            kd_klein_free_act(e);
+            kd_klein_drop_weights(e, 0, 4);
+            if (kd_klein_take_weights(e, 0, 2)) return -3;
+        }
+    }
+    if (!e->rows && MT + MI >= 1536) {
         const double l1_b = (double)e->l1_kb * 1024.0 * 0.98;
         for (int add = 0; add <= 128; add += 4) {
             int MIc = MI + add, Lc = MT + MIc;
@@ -1087,7 +1364,7 @@ static int kd_klein_step_impl(
     }
     const int L = MT + MI;
 
-    int err = kd_klein_ensure_graphs(e, MT, MI);
+    if (!e->rows) err = kd_klein_ensure_graphs(e, MT, MI);
     if (err && e->use_w8a16) {
         LOGE("klein W8A16 graph compile failed -> falling back to FP16");
         e->use_w8a16 = 0;
@@ -1099,14 +1376,8 @@ static int kd_klein_step_impl(
         if (e->mdl_d2)  { e->api.Model_free(e->mdl_d2);  e->mdl_d2  = NULL; }
         if (e->cmp_s)   { e->api.Compilation_free(e->cmp_s);   e->cmp_s   = NULL; }
         if (e->mdl_s)   { e->api.Model_free(e->mdl_s);   e->mdl_s   = NULL; }
-        const size_t mat_b = (size_t)e->D * e->D * 2;
-        for (int s = 0; s < 2; s++) {
-            for (int i = 0; i < 13; i++) {
-                ahwb_free(&e->api, &e->wmem[s][i]);
-                if (ahwb_alloc(&e->api, e->createAHWB, &e->wmem[s][i], mat_b) != 0) return -3;
-            }
-            e->loaded_blk[s] = -1;
-        }
+        kd_klein_drop_weights(e, 0, 4);
+        if (kd_klein_take_weights(e, 0, 2)) return -3;
         err = kd_klein_ensure_graphs(e, MT, MI);
     }
     if (err) return err;
@@ -1115,9 +1386,9 @@ static int kd_klein_step_impl(
     const float rsi = 1.0f / 16.0f;
     {
         void *pt = NULL, *pi = NULL;
-        if (AHardwareBuffer_lock(e->xt_mem[0].buf, AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN, -1, NULL, &pt) != 0 || !pt) return -3;
-        if (AHardwareBuffer_lock(e->xi_mem[0].buf, AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN, -1, NULL, &pi) != 0 || !pi) {
-            AHardwareBuffer_unlock(e->xt_mem[0].buf, NULL); return -3;
+        if (kd_lock(&e->xt_mem[0], AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN, &pt) != 0 || !pt) return -3;
+        if (kd_lock(&e->xi_mem[0], AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN, &pi) != 0 || !pi) {
+            kd_unlock(&e->xt_mem[0]); return -3;
         }
         uint16_t *dt = (uint16_t *)pt, *di = (uint16_t *)pi;
         memset(dt, 0, (size_t)MT * D * 2);
@@ -1132,20 +1403,20 @@ static int kd_klein_step_impl(
             uint16_t *dr = di + (size_t)t * D;
             for (int d = 0; d < D; d++) dr[d] = f2h(sr[d] * rsi);
         }
-        AHardwareBuffer_unlock(e->xi_mem[0].buf, NULL);
-        AHardwareBuffer_unlock(e->xt_mem[0].buf, NULL);
+        kd_unlock(&e->xi_mem[0]);
+        kd_unlock(&e->xt_mem[0]);
     }
 
     /* Pack RoPE tables (split for Double d1t/d1i + joined for Single) */
     uint64_t rh = hash_f32(cs, (size_t)Se * 64) ^ (hash_f32(cs + (size_t)T_in * 64, (size_t)N_valid * 64) * 1099511628211ULL) ^ ((uint64_t)L << 32) ^ (uint64_t)MT;
     if (rh != e->rope_hash) {
         void *pc = NULL, *ps = NULL, *pct = NULL, *pst = NULL, *pci = NULL, *psi = NULL;
-        if (AHardwareBuffer_lock(e->cos_mem.buf,  AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN, -1, NULL, &pc)  == 0 && pc  &&
-            AHardwareBuffer_lock(e->sin_mem.buf,  AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN, -1, NULL, &ps)  == 0 && ps  &&
-            AHardwareBuffer_lock(e->cost_mem.buf, AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN, -1, NULL, &pct) == 0 && pct &&
-            AHardwareBuffer_lock(e->sint_mem.buf, AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN, -1, NULL, &pst) == 0 && pst &&
-            AHardwareBuffer_lock(e->cosi_mem.buf, AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN, -1, NULL, &pci) == 0 && pci &&
-            AHardwareBuffer_lock(e->sini_mem.buf, AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN, -1, NULL, &psi) == 0 && psi) {
+        if (kd_lock(&e->cos_mem, AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN, &pc)  == 0 && pc  &&
+            kd_lock(&e->sin_mem, AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN, &ps)  == 0 && ps  &&
+            kd_lock(&e->cost_mem, AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN, &pct) == 0 && pct &&
+            kd_lock(&e->sint_mem, AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN, &pst) == 0 && pst &&
+            kd_lock(&e->cosi_mem, AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN, &pci) == 0 && pci &&
+            kd_lock(&e->sini_mem, AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN, &psi) == 0 && psi) {
             uint16_t *dc = (uint16_t *)pc, *ds = (uint16_t *)ps;
             uint16_t one_h = f2h(1.0f), zero_h = f2h(0.0f);
             for (size_t i = 0; i < (size_t)L * 64; i++) { dc[i] = one_h; ds[i] = zero_h; }
@@ -1159,23 +1430,27 @@ static int kd_klein_step_impl(
             memcpy(psi, ds + (size_t)MT * 64, (size_t)MI * 64 * 2);
             e->rope_hash = rh;
         }
-        if (psi) AHardwareBuffer_unlock(e->sini_mem.buf, NULL);
-        if (pci) AHardwareBuffer_unlock(e->cosi_mem.buf, NULL);
-        if (pst) AHardwareBuffer_unlock(e->sint_mem.buf, NULL);
-        if (pct) AHardwareBuffer_unlock(e->cost_mem.buf, NULL);
-        if (ps)  AHardwareBuffer_unlock(e->sin_mem.buf, NULL);
-        if (pc)  AHardwareBuffer_unlock(e->cos_mem.buf, NULL);
+        if (psi) kd_unlock(&e->sini_mem);
+        if (pci) kd_unlock(&e->cosi_mem);
+        if (pst) kd_unlock(&e->sint_mem);
+        if (pct) kd_unlock(&e->cost_mem);
+        if (ps)  kd_unlock(&e->sin_mem);
+        if (pc)  kd_unlock(&e->cos_mem);
     }
-    {
+    if (e->rows) {
+        for (int r = 0; r < L; r++) e->hd.valid[r] = r < Se || (r >= MT && r < MT + N_valid);
+        if (kd_heads_mask(&e->hd)) return -3;
+        kd_heads_step(&e->hd, hash_f32(seq, (size_t)Se * D) ^ rh, hash_f32(tv, (size_t)D * 3) | 1);
+    } else {
         void *pm = NULL;
-        if (AHardwareBuffer_lock(e->mask_mem.buf, AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN, -1, NULL, &pm) == 0 && pm) {
+        if (kd_lock(&e->mask_mem, AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN, &pm) == 0 && pm) {
             uint16_t *dm = (uint16_t *)pm;
             uint16_t z_h = f2h(0.0f), n_h = f2h(-10000.0f);
             for (int t = 0; t < L; t++) {
                 int valid = (t < Se) || (t >= MT && t < MT + N_valid);
                 dm[t] = valid ? z_h : n_h;
             }
-            AHardwareBuffer_unlock(e->mask_mem.buf, NULL);
+            kd_unlock(&e->mask_mem);
         }
     }
 
@@ -1206,22 +1481,43 @@ static int kd_klein_step_impl(
     const size_t x_bytes  = (size_t)L  * D * 2;
     const size_t rope_bytes = (size_t)L * 64 * 2;
     const size_t mask_bytes = (size_t)L * 2;
-    const size_t full_b = (size_t)D * D * (e->use_w8a16 ? 1u : 2u);
-    const size_t part_b = full_b / (size_t)e->ksplit;
     double mdla_ms = 0.0, io_ms = 0.0;
 
     /* 1. Double Blocks (0 .. nd-1): 2-stage zero-SLICE / zero-asymmetric-CONCAT execution */
     for (int i = 0; i < nd && !err; i++) {
         if (atomic_load(&g_abort)) { err = -99; break; }
+        const int four = e->slots == 4, base = four ? ((i + nd) & 1) * 2 : 0;      /* the last double block in the second pair, the single ones in the first */
         double tio0 = now_ms();
-        err = kd_klein_load_double(e, i);
+        err = kd_klein_load_double(e, i, base);
         io_ms += now_ms() - tio0;
         if (err) break;
+        KdKleinPfArg nxt = { e, i + 1, i + 1 < nd ? base ^ 2 : nd & 1, 0 };
+        pthread_t nth;
+        const int ahead = four && i + 1 < nb && pthread_create(&nth, NULL, kd_klein_pf_fn, &nxt) == 0;
 
         int cur_x = i & 1, nxt_x = (i + 1) & 1;
         const uint16_t *nrm = e->norms_h + (size_t)i * 4 * 128;
         uint16_t lns_h = f2h((i < 2) ? 1.0f : 0.0625f);
 
+        if (e->rows) {
+            err = kd_rows_run_qkv(e, KD_KR_QT, base, MT, &e->xt_mem[cur_x], &e->cost_mem, &e->sint_mem, d_sc[0][0], d_sh[0][0], nrm, &lns_h, e->gt, &mdla_ms);
+            if (!err) err = kd_rows_run_qkv(e, KD_KR_QI, base + 1, MI, &e->xi_mem[cur_x], &e->cosi_mem, &e->sini_mem, d_sc[1][0], d_sh[1][0], nrm + 2 * 128, &lns_h, e->gi, &mdla_ms);
+            if (!err) {
+                const double tj0 = now_ms();
+                KdJoin j[3] = {{e, 0, 0}, {e, 1, 0}, {e, 2, 0}};
+                pthread_t th[2]; int on[2];
+                for (int k = 0; k < 2; k++) { on[k] = !pthread_create(&th[k], NULL, kd_join_fn, &j[k]); if (!on[k]) kd_join_fn(&j[k]); }
+                kd_join_fn(&j[2]);
+                for (int k = 0; k < 2; k++) if (on[k]) pthread_join(th[k], NULL);
+                err = j[0].err | j[1].err | j[2].err;
+                io_ms += now_ms() - tj0;
+            }
+            if (!err) err = kd_heads_run(&e->hd, i, &mdla_ms);
+            for (int s = 0; s < 2 && !err; s++) {
+                const uint16_t *v[4] = {d_gt[s][0], d_sc[s][1], d_sh[s][1], d_gt[s][1]};
+                err = kd_rows_run_out(e, s ? KD_KR_OI : KD_KR_OT, base + s, s ? MI : MT, s ? MT : 0, s ? &e->xi_mem[cur_x] : &e->xt_mem[cur_x], v, 4, &lns_h, s ? &e->xi_mem[nxt_x] : &e->xt_mem[nxt_x], &mdla_ms);
+            }
+        } else {
         err = kd_klein_run_d1(e, e->cmp_d1t, 0, MT, &e->xt_mem[cur_x], &e->cost_mem, &e->sint_mem,
                               &e->qt_mem, &e->kt_mem, &e->vt_mem,
                               d_sc[0][0], d_sh[0][0], nrm + 0 * 128, nrm + 1 * 128, lns_h, &mdla_ms);
@@ -1261,7 +1557,7 @@ static int kd_klein_step_impl(
             }
             for (int s = 0; s < 2 && !err; s++) for (int k = 3; k < 13 && !err; k++) {
                 for (int p = 0; p < e->ksplit && !err; p++) {
-                    err = e->api.Execution_setInputFromMemory(exe, idx++, NULL, e->wmem[s][k].mem, (size_t)p * part_b, part_b);
+                    err = e->api.Execution_setInputFromMemory(exe, idx++, NULL, e->wmem[s][k][p].mem, 0, e->wmem[s][k][p].bytes);
                 }
             }
             if (e->use_w8a16) {
@@ -1277,8 +1573,15 @@ static int kd_klein_step_impl(
             mdla_ms += now_ms() - tm0;
             if (exe) e->api.Execution_free(exe);
         }
+        }
         if (!err && e->diag) kd_klein_diag_quads("d2_xi", i, &e->xi_mem[nxt_x], 0, MI, D);
         if (!err && e->sanity && i == 0) err = kd_check_first_block_f16("klein_d2_xi", i, &e->xi_mem[nxt_x], 0, MI, D, e->step_count == 0);
+        if (ahead) {
+            const double tw0 = now_ms();
+            pthread_join(nth, NULL);
+            if (!err && nxt.err) err = -2;
+            io_ms += now_ms() - tw0;
+        }
         if (!err) atomic_store(&e->done, i + 1);
         else LOGE("klein double block %d failed rc=%d", i, err);
     }
@@ -1288,16 +1591,16 @@ static int kd_klein_step_impl(
         double tj0 = now_ms();
         void *pt = NULL, *pi = NULL, *px = NULL;
         int dslot = nd & 1;
-        if (AHardwareBuffer_lock(e->xt_mem[dslot].buf, AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN, -1, NULL, &pt) != 0 || !pt) err = -3;
-        if (!err && (AHardwareBuffer_lock(e->xi_mem[dslot].buf, AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN, -1, NULL, &pi) != 0 || !pi)) err = -3;
-        if (!err && (AHardwareBuffer_lock(e->xmem[dslot].buf, AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN, -1, NULL, &px) != 0 || !px)) err = -3;
+        if (kd_lock(&e->xt_mem[dslot], AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN, &pt) != 0 || !pt) err = -3;
+        if (!err && (kd_lock(&e->xi_mem[dslot], AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN, &pi) != 0 || !pi)) err = -3;
+        if (!err && (kd_lock(&e->xmem[dslot], AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN, &px) != 0 || !px)) err = -3;
         if (!err) {
             memcpy(px, pt, xt_bytes);
             memcpy((uint8_t *)px + xt_bytes, pi, xi_bytes);
         }
-        if (px) AHardwareBuffer_unlock(e->xmem[dslot].buf, NULL);
-        if (pi) AHardwareBuffer_unlock(e->xi_mem[dslot].buf, NULL);
-        if (pt) AHardwareBuffer_unlock(e->xt_mem[dslot].buf, NULL);
+        if (px) kd_unlock(&e->xmem[dslot]);
+        if (pi) kd_unlock(&e->xi_mem[dslot]);
+        if (pt) kd_unlock(&e->xt_mem[dslot]);
         io_ms += now_ms() - tj0;
     }
 
@@ -1317,8 +1620,9 @@ static int kd_klein_step_impl(
             io_ms += now_ms() - tio0;
             if (err) break;
         }
-        int do_pf = e->single_prefetch && (i + 1 < nb);
-        KdKleinPfArg pfa = { e, i + 1, nxt_slot, 0 };
+        const int wrap = i + 1 == nb && e->slots == 4 && (nd & 1);      /* the next step's first block, where its pair is free */
+        int do_pf = e->single_prefetch && (i + 1 < nb || wrap);
+        KdKleinPfArg pfa = { e, wrap ? 0 : i + 1, wrap ? 2 : nxt_slot, 0 };
         pthread_t pth;
         if (do_pf) pthread_create(&pth, NULL, kd_klein_pf_fn, &pfa);
 
@@ -1326,6 +1630,12 @@ static int kd_klein_step_impl(
         const uint16_t *nrm = e->norms_h + (size_t)i * 4 * 128;
         uint16_t lns_h = f2h(0.0625f);
 
+        if (e->rows) {
+            const uint16_t *v[3] = {s_sc, s_sh, s_gt};
+            err = kd_rows_run_qkv(e, KD_KR_QL, cur_slot, L, &e->xmem[cur_x], &e->cos_mem, &e->sin_mem, s_sc, s_sh, nrm, &lns_h, e->hd.g, &mdla_ms);
+            if (!err) err = kd_heads_run(&e->hd, i, &mdla_ms);
+            if (!err) err = kd_rows_run_out(e, KD_KR_OL, cur_slot, L, 0, &e->xmem[cur_x], v, 3, &lns_h, &e->xmem[nxt_x], &mdla_ms);
+        } else {
         NeuronExecution *exe = NULL;
         err = e->api.Execution_create(e->cmp_s, &exe);
         if (!err && e->api.Execution_setBoostHint) e->api.Execution_setBoostHint(exe, 100);
@@ -1342,7 +1652,7 @@ static int kd_klein_step_impl(
         if (!err) err = e->api.Execution_setInput(exe, idx++, NULL, nrm + 1 * 128, 128 * 2);
         for (int k = 0; k < 13 && !err; k++) {
             for (int p = 0; p < e->ksplit && !err; p++) {
-                err = e->api.Execution_setInputFromMemory(exe, idx++, NULL, e->wmem[cur_slot][k].mem, (size_t)p * part_b, part_b);
+                err = e->api.Execution_setInputFromMemory(exe, idx++, NULL, e->wmem[cur_slot][k][p].mem, 0, e->wmem[cur_slot][k][p].bytes);
             }
         }
         if (e->use_w8a16) {
@@ -1357,6 +1667,7 @@ static int kd_klein_step_impl(
         if (!err) err = e->api.Execution_compute(exe);
         mdla_ms += now_ms() - tm0;
         if (exe) e->api.Execution_free(exe);
+        }
 
         double tw0 = now_ms();
         if (do_pf) { pthread_join(pth, NULL); if (!err && pfa.err) err = -2; }
@@ -1372,7 +1683,7 @@ static int kd_klein_step_impl(
 
     /* Copy output xmem[nb & 1] back into seq scaled by 16.0f */
     void *po = NULL;
-    if (AHardwareBuffer_lock(e->xmem[nb & 1].buf, AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN, -1, NULL, &po) != 0 || !po) return -4;
+    if (kd_lock(&e->xmem[nb & 1], AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN, &po) != 0 || !po) return -4;
     {
         const uint16_t *sx = (const uint16_t *)po;
         const float rso = 16.0f;
@@ -1387,11 +1698,11 @@ static int kd_klein_step_impl(
             for (int d = 0; d < D; d++) { float v = h2f(sr[d]) * rso; dr[d] = isfinite(v) ? v : 0.f; }
         }
     }
-    AHardwareBuffer_unlock(e->xmem[nb & 1].buf, NULL);
+    kd_unlock(&e->xmem[nb & 1]);
 
     e->step_count++;
-    LOGI("klein step (MT=%d MI=%d L=%d): total %.2fs (mdla %.2fs = %.1f ms/blk, io %.2fs) | avail=%lld MB rss=%lld MB",
-         MT, MI, L, (now_ms() - ts0) / 1e3, mdla_ms / 1e3, mdla_ms / nb, io_ms / 1e3,
+    LOGI("klein step (MT=%d MI=%d L=%d): total %.2fs (mdla %.2fs = %.1f ms/blk, io %.2fs, %d exact runs, %d rows by the CPU) | avail=%lld MB rss=%lld MB",
+         MT, MI, L, (now_ms() - ts0) / 1e3, mdla_ms / 1e3, mdla_ms / nb, io_ms / 1e3, e->hd.exact_runs, e->hd.rows_fixed,
          read_mem_avail_mb(), read_rss_mb());
     if (e->lora) kd_klein_lora_log_step(e->lora, e->step_lora_dbl_ms, e->step_lora_sng_ms, e->step_lora_streams, e->single_prefetch);
     return 0;

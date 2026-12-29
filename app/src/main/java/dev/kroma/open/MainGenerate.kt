@@ -151,10 +151,11 @@ internal fun MainActivity.generate(jobs: List<Job>) {
     songs.pause()
     goBtn.text = tr(R.string.stop); extraBtns.forEach { it.isEnabled = false }; trashBtn?.isEnabled = false; buttons()
     Logs.run("generate ${jobs.size} picture(s)"); Logs.add("memory ${availMb()}MB available")
+    thread { runCatching { Prepared.dropOld(models.root).let { (n, b) -> if (n > 0) Logs.add("prepared by an earlier version, deleted: $n files, ${b shr 20} MB") } } }
     // which build made it and on what: a report then says by itself which app and engine libraries ran
     Logs.add("app ${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE}) ${BuildConfig.BUILD_TYPE} · installed " +
         java.text.SimpleDateFormat("MM-dd HH:mm", java.util.Locale.US).format(java.util.Date(runCatching { packageManager.getPackageInfo(packageName, 0).lastUpdateTime }.getOrDefault(0L))) +
-        " · chip ${chip?.tag} ${chip?.arch ?: "-"} · ${android.os.Build.MODEL}")
+        " · chip ${chip?.title ?: "-"} (${android.os.Build.SOC_MODEL}) ${chip?.arch ?: "-"} · ${android.os.Build.MODEL}")
     Logs.armDiag(models.root)
     window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON); GenService.start(this); if (count > 1) offerBatteryFree()
     bar.progress = 0; bar.visibility = View.VISIBLE; lockTv.visibility = View.VISIBLE; askTv.visibility = View.GONE
@@ -319,21 +320,21 @@ internal fun MainActivity.generate(jobs: List<Job>) {
 
 /** One FLUX.2 Klein picture (the built-in models are distilled to 4 steps, one pass; a fine-tune's CFG and negative from the extended settings). True when it was saved. */
 internal fun MainActivity.makeKlein(root: File, qtok: QwenTok, prompt: String, steps0: Int, seed: Long, w: Int, h: Int, k: Int, count: Int, tRun: Long, loras: List<Pair<String, Int>> = emptyList(), id: String = "klein"): Boolean {
-    val b = File(root, if (id == "klein9") "klein9_bundle" else "klein_bundle"); val gh = h / 16; val gw = w / 16; val steps = steps0; var t1 = 0L; var d1 = -1
+    val b = File(root, if (id == "klein9") "klein9_bundle" else "klein_bundle"); val gh = h / 16; val gw = w / 16; var t1 = 0L; var d1 = -1
     val vae = File(b, "vae").takeIf { it.isDirectory } ?: File(root, "moss_bundle/vae")
     runOnUiThread { bar.progress = 0; bar.isIndeterminate = true }
     status(tr(R.string.preparing))
     val custom = Custom.engineDir(root, id)
     // a fine-tune (its own sampling, cfg and negative) -- the INT8 copy is the built-in model at another precision, not one
     val fineTune = Custom.isFineTune(root, id)
-    // the extended settings (CFG, negative) only when a fine-tune draws: the built-in models are distilled (cfg 1, one pass, no negative)
-    val kt = Advanced.KLEIN_TURBO
-    val tune = if (fineTune) Advanced.tuning(id) else Advanced.Tuning(kt.sampler, kt.scheduler, kt.shift.toDouble(), kt.cfg.toDouble(), "")
+    // the extended settings; off, the model's own (the built-in models are distilled: Euler on the release's schedule, one pass)
+    val tune = Advanced.tuning(id)
+    val sig = KleinGen.schedule(gh * gw, steps0, tune.sampler, tune.scheduler, tune.shift); val steps = sig.size - 1
     val x0 = KleinGen(custom ?: File(b, "engine")) { Logs.add(it) }.use { g ->
         val mine = loras.mapNotNull { (n, p) -> File(root, "lora/$id/$n").takeIf { it.isDirectory }?.let { it to p / 100f } }
         if (mine.isNotEmpty()) { g.loraSet = LoraSet.write(File(b, ".set.txt"), mine); Logs.add("lora " + mine.joinToString(", ") { "${it.first.name} ${(it.second * 100).toInt()}" }) }
         val t0 = System.currentTimeMillis()
-        Logs.add("  klein: cfg ${tune.cfg}" + if (tune.usesCfg) ", negative ${tune.negative.length} chars" else "")
+        Logs.add("  klein: $tune")
         val ids = KleinGen.promptIds(qtok, prompt); val ctx = g.context(File(b, "kte"), ids)
         val negIds = if (tune.usesCfg) KleinGen.promptIds(qtok, tune.negative) else null; val negCtx = negIds?.let { g.context(File(b, "kte"), it) }
         Logs.add("  text ${ids.size} tokens · ${(System.currentTimeMillis() - t0) / 1000.0}s · " + ctx.let { c -> var bad = 0; var mx = 0f; for (v in c) { if (!v.isFinite()) bad++ else if (kotlin.math.abs(v) > mx) mx = kotlin.math.abs(v) }; "ctx max|x| %.2f · NaN/inf $bad of ${c.size}".format(mx) })
@@ -343,11 +344,11 @@ internal fun MainActivity.makeKlein(root: File, qtok: QwenTok, prompt: String, s
         // the reference pictures share about a megapixel (their tokens join the picture's in every attention)
         val edit = editMode(id); val files = imgRefs()
         if (files.isNotEmpty()) status(tr(if (edit) R.string.reading_the_reference_pictures else R.string.reading_the_start_image))
-        val refs = if (!edit) emptyList() else files.mapNotNull { f -> android.graphics.BitmapFactory.decodeFile(f.absolutePath)?.let { bm -> KleinGen.encodeRef(bm, vae, area = 1024 * 1024 / files.size, log = { Logs.add(it) }) } }
+        val refs = if (!edit) emptyList() else files.mapNotNull { f -> android.graphics.BitmapFactory.decodeFile(f.absolutePath)?.let { bm -> KleinGen.encodeRef(bm, vae, area = Limits.REF_AREA / files.size, log = { Logs.add(it) }) } }
         val init = if (edit) null else files.firstOrNull()?.let { f -> android.graphics.BitmapFactory.decodeFile(f.absolutePath)?.let { bm -> KleinGen.encodeStart(bm, vae, w, h) { Logs.add(it) }.also { bm.recycle() } } }
         val dn = denoisePct(); val from = if (init == null) 0 else Math.round(steps * (100 - dn) / 100f).coerceIn(0, steps - 1)
         if (init != null) Logs.add("img2img: change $dn%, from step ${from + 1}/$steps")
-        g.generate(ctx, ids.size, gh, gw, seed, steps, { stopRequested }, preview, refs, negCtx, negIds?.size ?: 0, tune.cfg.toFloat(), init, from) { i, u ->
+        g.generate(ctx, ids.size, gh, gw, seed, sig, tune.sampler, tune.shift, { stopRequested }, preview, refs, negCtx, negIds?.size ?: 0, tune.cfg.toFloat(), init, from) { i, u ->
             stepNow = i; stepsNow = steps
             val done = i * nb + u
             if (d1 < 0 || done < d1) { t1 = System.currentTimeMillis(); d1 = done; runOnUiThread { bar.isIndeterminate = false; bar.max = total * 100 } }   // the first report seen, not done == 1: grouped reports or an img2img skip it (t1 stayed 0: millions of minutes)
@@ -371,8 +372,9 @@ internal fun MainActivity.makeKlein(root: File, qtok: QwenTok, prompt: String, s
     else bmp0
     val meta = org.json.JSONObject().apply {
         put("model", modelName(chip!!, id, weightFmt(id))); put("app", Look.appName); put("ai_generated", true)
-        put("prompt", prompt); put("seed", seed); put("steps", steps); put("width", w); put("height", h)
-        if (tune.usesCfg) { put("cfg", tune.cfg); if (tune.negative.isNotEmpty()) put("negative", tune.negative) }
+        put("prompt", prompt); put("seed", seed); put("steps", steps0); put("width", w); put("height", h)
+        if (Advanced.on) { put("sampler", tune.sampler); put("scheduler", tune.scheduler); put("shift", tune.shift) }
+        if (Advanced.on || tune.usesCfg) { put("cfg", tune.cfg); if (tune.usesCfg && tune.negative.isNotEmpty()) put("negative", tune.negative) }
         if (fineTune) Advanced.custom(id).takeIf { it.isNotEmpty() }?.let { put("finetune", it) }
     }.toString()
     if (!deliver(bmp, prompt, "metheus_$seed", meta, id)) return false

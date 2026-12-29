@@ -14,8 +14,8 @@ class KleinGen(private val dir: File, private val log: (String) -> Unit = {}) : 
             // on the DSP when the bundle has the DSP encoder (about 2 s at 1 MP; its width in 256s), else on the CPU through ONNX (about 20 s at 0.6 MP)
             val dsp = File(vae, "fvenc.w").isFile; val onnx = File(vae, "fvae_enc.onnx"); if (!dsp && !onnx.isFile) { log("reference: no encoder (vae/fvenc.w or fvae_enc.onnx)"); return null }
             val t0 = System.currentTimeMillis(); val s = Math.sqrt((if (dsp) area else 768 * 768).toDouble() / (src.width.toDouble() * src.height)).coerceAtMost(1.0)
-            val W = if (dsp) maxOf(256, Math.round(src.width * s / 256).toInt() * 256) else maxOf(16, (src.width * s / 16).toInt() * 16)
-            val H = if (dsp) maxOf(16, Math.round(src.height * (W.toDouble() / src.width) / 16).toInt() * 16) else maxOf(16, (src.height * s / 16).toInt() * 16)
+            val W = if (dsp && Engine.fvStep < 256) maxOf(128, Math.round(src.width * s / 64).toInt() * 64) else if (dsp) maxOf(256, Math.round(src.width * s / 256).toInt() * 256) else maxOf(16, (src.width * s / 16).toInt() * 16)
+            val H = if (dsp && Engine.fvStep < 256) maxOf(128, Math.round(src.height * (W.toDouble() / src.width) / 64).toInt() * 64) else if (dsp) maxOf(16, Math.round(src.height * (W.toDouble() / src.width) / 16).toInt() * 16) else maxOf(16, (src.height * s / 16).toInt() * 16)
             val bm = android.graphics.Bitmap.createScaledBitmap(src, W, H, true); val px = IntArray(W * H); bm.getPixels(px, 0, W, 0, 0, W, H)
             val inp = FloatArray(3 * H * W); for (i in 0 until H * W) { val v = px[i]; inp[i] = ((v shr 16) and 255) / 127.5f - 1f; inp[H * W + i] = ((v shr 8) and 255) / 127.5f - 1f; inp[2 * H * W + i] = (v and 255) / 127.5f - 1f }
             val z = if (dsp) FloatArray(32 * (H / 8) * (W / 8)).takeIf { Engine.fvEnc(vae.absolutePath, inp, H, W, it) == 0 } ?: run { log("reference: the DSP encoder failed"); return null }
@@ -27,7 +27,7 @@ class KleinGen(private val dir: File, private val log: (String) -> Unit = {}) : 
             val lh = H / 8; val lw = W / 8; val rh = lh / 2; val rw = lw / 2; val n = rh * rw; val lat = FloatArray(128 * n)
             for (c in 0 until 128) { val mu = mean.getDouble(c).toFloat(); val sd = std.getDouble(c).toFloat(); val c32 = c / 4; val py = (c / 2) % 2; val qx = c % 2
                 for (i in 0 until n) { val y = i / rw; val x = i % rw; lat[c * n + i] = (z[(c32 * lh + 2 * y + py) * lw + 2 * x + qx] - mu) / sd } }
-            log("  reference ${W}x$H encoded on the ${if (dsp) "DSP" else "CPU"} · ${System.currentTimeMillis() - t0} ms")
+            log("  reference ${W}x$H encoded · ${System.currentTimeMillis() - t0} ms")
             return Ref(lat, rh, rw)
         }
         /** img2img's start picture at the picture's own size [W] x [H] (cut to cover it): the latent [128 x (H/16)(W/16)], batch-normalised
@@ -39,7 +39,7 @@ class KleinGen(private val dir: File, private val log: (String) -> Unit = {}) : 
             val sw = maxOf(W, Math.round(src.width * k).toInt()); val sh = maxOf(H, Math.round(src.height * k).toInt())
             val sc = android.graphics.Bitmap.createScaledBitmap(src, sw, sh, true); val px = IntArray(W * H); sc.getPixels(px, 0, W, (sw - W) / 2, (sh - H) / 2, W, H)
             if (sc !== src) sc.recycle()
-            val Wp = if (dsp) (W + 255) / 256 * 256 else W
+            val Wp = if (dsp) Engine.fvStep.let { (W + it - 1) / it * it } else W
             val inp = FloatArray(3 * H * Wp)
             for (y in 0 until H) for (x in 0 until Wp) { val v = px[y * W + minOf(x, W - 1)]; val i = y * Wp + x
                 inp[i] = ((v shr 16) and 255) / 127.5f - 1f; inp[H * Wp + i] = ((v shr 8) and 255) / 127.5f - 1f; inp[2 * H * Wp + i] = (v and 255) / 127.5f - 1f }
@@ -53,7 +53,7 @@ class KleinGen(private val dir: File, private val log: (String) -> Unit = {}) : 
             val rh = lh / 2; val rw = lw / 2; val n = rh * rw; val lat = FloatArray(128 * n)
             for (c in 0 until 128) { val mu = mean.getDouble(c).toFloat(); val sd = std.getDouble(c).toFloat(); val c32 = c / 4; val py = (c / 2) % 2; val qx = c % 2
                 for (i in 0 until n) { val y = i / rw; val x = i % rw; lat[c * n + i] = (zp[(c32 * lh + 2 * y + py) * lwp + 2 * x + qx] - mu) / sd } }
-            log("  start image ${W}x$H encoded on the ${if (dsp) "DSP" else "CPU"} · ${System.currentTimeMillis() - t0} ms")
+            log("  start image ${W}x$H encoded · ${System.currentTimeMillis() - t0} ms")
             return lat
         }
         const val C = 128
@@ -73,6 +73,13 @@ class KleinGen(private val dir: File, private val log: (String) -> Unit = {}) : 
                 val b = m200 - 200.0 * a; if (steps > 200) m200 else a * steps + b }
             val e = Math.exp(mu)
             return DoubleArray(steps + 1) { i -> if (i == steps) 0.0 else { val s = 1.0 - i * (1.0 - 1.0 / steps) / maxOf(steps - 1, 1); e / (e + (1.0 / s - 1.0)) } }
+        }
+        /** The schedule a run takes for [n] picture tokens: "klein" is the release's own ([sigmas], which follows the size), the other names
+         *  [Sched]'s with [shift]. uni_pc takes one step more and drops the sigma before the last, as [Sched.forSampler]. */
+        fun schedule(n: Int, steps: Int, sampler: String, scheduler: String, shift: Double): DoubleArray {
+            if (scheduler != "klein") return Sched.forSampler(sampler, steps, shift, scheduler)
+            if (sampler != "uni_pc") return sigmas(n, steps)
+            val s = sigmas(n, steps + 1); return DoubleArray(s.size - 1) { if (it < s.size - 2) s[it] else s[s.size - 1] }
         }
     }
     /** the blocks' width: 4B 3072, 9B 4096 */
@@ -124,10 +131,11 @@ class KleinGen(private val dir: File, private val log: (String) -> Unit = {}) : 
     class Ref(val lat: FloatArray, val rh: Int, val rw: Int)
     /** [ctx] [S x 7680] -> the denoised latent [128 x gh x gw] (the VAE's batch-normalised, 2 x 2 patched space). With [cfg] > 1 and a
      *  negative context [negCtx] [negS x 7680] each step runs the blocks twice, v = v_neg + cfg (v - v_neg) (a fine-tune that is not
-     *  distilled); the built-in models are distilled to one pass (cfg 1). */
-    fun generate(ctx: FloatArray, S: Int, gh: Int, gw: Int, seed: Long, steps: Int, stop: () -> Boolean, onPreview: (FloatArray) -> Unit,
+     *  distilled); the built-in models are distilled to one pass (cfg 1). [sig] the sigmas ([schedule]), [sampler] one of [FlowSampler]'s. */
+    fun generate(ctx: FloatArray, S: Int, gh: Int, gw: Int, seed: Long, sig: DoubleArray, sampler: String, shift: Double, stop: () -> Boolean, onPreview: (FloatArray) -> Unit,
                  refs: List<Ref> = emptyList(), negCtx: FloatArray? = null, negS: Int = 0, cfg: Float = 1f,
                  init: FloatArray? = null, from: Int = 0, onStep: (Int, Int) -> Unit): FloatArray {
+        val steps = sig.size - 1; val i0 = if (init != null) from else 0
         val guided = cfg > 1.0001f && negCtx != null; val Sm = if (guided) maxOf(S, negS) else S
         val N = gh * gw; val NR = refs.sumOf { it.rh * it.rw }; val N32 = (N + NR + 31) / 32 * 32; val S32 = (Sm + 31) / 32 * 32
         val L = MossGen.rows(S32 + N32); val T = L - N32                  // what the rows' rule adds goes to the text's padding
@@ -149,12 +157,14 @@ class KleinGen(private val dir: File, private val log: (String) -> Unit = {}) : 
         val refEmb = if (NR == 0) FloatArray(0) else FloatArray(NR * D).also { out -> var at = 0
             for (f in refs) { val n = f.rh * f.rw; val tok = FloatArray(n * C); for (c in 0 until C) for (p in 0 until n) tok[p * C + c] = f.lat[c * n + p]
                 System.arraycopy(lin("x_embedder", tok, n), 0, out, at * D, n * D); at += n } }
-        val sig = sigmas(N, steps); val rng = java.util.Random(seed)
+        val rng = java.util.Random(seed)
         val x = FloatArray(C * N) { rng.nextGaussian().toFloat() }; var x0 = x
         // img2img: the flow's noising of the start picture to the step it starts from
         if (init != null) { val sf = sig[from].toFloat(); for (j in x.indices) x[j] = sf * x[j] + (1 - sf) * init[j] }
         val prof = Engine.OpProf()
-        for (i in (if (init != null) from else 0) until steps) {
+        // the release's Euler step is taken as it always was (below); any other sampler from the denoised estimate
+        val fs = if (sampler == "euler") null else FlowSampler(sampler, sig, i0, { FloatArray(C * N) { rng.nextGaussian().toFloat() } }, shift)
+        for (i in i0 until steps) {
             if (stop()) break
             val t0 = System.currentTimeMillis()
             // the time: 256 dims, then the modulations (their order shift, scale, gate; the engine's scale, shift, gate)
@@ -185,7 +195,8 @@ class KleinGen(private val dir: File, private val log: (String) -> Unit = {}) : 
             if (guided) { val vn = pass(ntxt!!, negS, 1); prof.add(); for (j in v.indices) v[j] = vn[j] + cfg * (v[j] - vn[j]) }
             onStep(i, nb)
             val dt = (sig[i + 1] - sig[i]).toFloat(); val s = sig[i].toFloat(); val den = FloatArray(C * N)
-            for (c in 0 until C) for (p in 0 until N) { val vv = v[p * C + c]; den[c * N + p] = x[c * N + p] - s * vv; x[c * N + p] += dt * vv }
+            for (c in 0 until C) for (p in 0 until N) { val vv = v[p * C + c]; den[c * N + p] = x[c * N + p] - s * vv; if (fs == null) x[c * N + p] += dt * vv }
+            fs?.step(x, den, i)
             x0 = if (i + 1 < steps) den else x
             if (i + 1 < steps) onPreview(den)
             log("  step ${i + 1}: ${(System.currentTimeMillis() - t0) / 1000.0}s, blocks ${tEng / 1000.0}s" + if (guided) " (cfg $cfg, 2 passes)" else "")

@@ -94,6 +94,7 @@
     <string name="pictures_the_classifier_rates_as">"Les images que le classificateur juge pour adultes seront affichées et enregistrées. Les contenus impliquant des mineurs restent bloqués. Vous êtes responsable de ce que vous générez."</string>
     <string name="turn_on">"Activer"</string>
     <string name="preparing">"Préparation…"</string>
+    <string name="first_at_this_size">"Première fois à cette taille : la préparation du modèle pour le NPU prend environ une demi-minute, une seule fois"</string>
     <string name="progress">"Progression"</string>
     <string name="kroma_is_working">"Metheus travaille"</string>
     <string name="prompt_too_long_only_the">"Prompt trop long : seuls les %1$s premiers tokens sur %2$s sont utilisés"</string>
@@ -497,4 +498,6 @@
     <string name="fixed_prompt_hint">"Pour ce modèle seulement, toujours placé avant le prompt"</string>
     <string name="negative_prompt">"Prompt négatif"</string>
     <string name="storage_unavailable">Le stockage du téléphone n\'est pas disponible pour le moment. Fermez l\'application et rouvrez-la dans un instant.</string>
+    <string name="model_stand_in">"%1$s n\'est pas sur ce téléphone, %2$s a été ouvert."</string>
+    <string name="newer_version">"La version %1$s est sortie. Touchez pour ouvrir sa page."</string>
 </resources>

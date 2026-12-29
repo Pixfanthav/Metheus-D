@@ -24,3 +24,9 @@ enum class ModelKind(val id: String, val family: String, val full: String) {
         fun family(id: String?): String = of(id)?.family ?: id.orEmpty()
     }
 }
+
+/** the model to open when [want] is not among [have]: the other Klein for a Klein, else the first that makes pictures */
+internal fun standIn(want: String?, have: List<String>): String? = when {
+    want in have -> want
+    want == "klein" || want == "klein9" -> listOf("klein", "klein9").firstOrNull { it in have }
+    else -> null } ?: have.firstOrNull { it != "yue" && it != "mage" } ?: have.firstOrNull()

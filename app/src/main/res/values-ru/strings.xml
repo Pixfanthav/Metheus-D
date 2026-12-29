@@ -94,6 +94,7 @@
     <string name="pictures_the_classifier_rates_as">"Картинки, которые классификатор относит к контенту для взрослых, будут показываться и сохраняться. Контент с участием несовершеннолетних остаётся заблокированным. Ответственность за созданное несёте вы."</string>
     <string name="turn_on">"Включить"</string>
     <string name="preparing">"Подготовка…"</string>
+    <string name="first_at_this_size">"Первый раз в этом размере: подготовка модели для NPU занимает около полуминуты, один раз"</string>
     <string name="progress">"Ход работы"</string>
     <string name="kroma_is_working">"Metheus работает"</string>
     <string name="prompt_too_long_only_the">"Промпт слишком длинный: используются только первые %1$s из %2$s токенов"</string>
@@ -497,4 +498,6 @@
     <string name="fixed_prompt_hint">"Только для этой модели, всегда ставится перед промптом"</string>
     <string name="negative_prompt">"Негативный промпт"</string>
     <string name="storage_unavailable">Память телефона сейчас недоступна. Закройте приложение и откройте его снова чуть позже.</string>
+    <string name="model_stand_in">"%1$s нет на этом телефоне, открыта %2$s."</string>
+    <string name="newer_version">"Вышла версия %1$s. Нажмите, чтобы открыть её страницу."</string>
 </resources>

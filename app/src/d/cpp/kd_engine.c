@@ -19,7 +19,11 @@
 #include <android/hardware_buffer.h>
 #include <android/log.h>
 #include <errno.h>
+#include <dirent.h>
 #include <fcntl.h>
+#include <errno.h>
+#include <sys/mman.h>
+#include <sys/ioctl.h>
 #include <jni.h>
 #include <math.h>
 #include <pthread.h>
@@ -105,11 +109,30 @@ typedef struct {
     AHardwareBuffer *buf;
     NeuronMemory *mem;
     size_t bytes;
+    void *map; int fd;      /* from the DMA heap instead of buf: where it is mapped, and its file */
+    int cpu;                /* the CPU had it since the last run */
 } AhwbMem;
 
+#define KD_HEAP "/dev/dma_heap/mtk_mm-coherent"
+static int g_heap = 0;      /* 1: the engine's buffers come from KD_HEAP */
+static int kd_heap_alloc(NeuronAPI *api, AhwbMem *m, size_t bytes) {
+    struct { uint64_t len; uint32_t fd, fd_flags; uint64_t heap_flags; } a = { (bytes + 4095) & ~4095ULL, 0, O_RDWR | O_CLOEXEC, 0 };
+    if (!api->Memory_createFromFd) return -1;
+    const int h = open(KD_HEAP, O_RDONLY | O_CLOEXEC);
+    if (h < 0) return -1;
+    const int r = ioctl(h, _IOWR('H', 0, a), &a);
+    close(h);
+    if (r < 0) return -1;
+    void *map = mmap(NULL, a.len, PROT_READ | PROT_WRITE, MAP_SHARED, (int)a.fd, 0);
+    if (map == MAP_FAILED) { close((int)a.fd); return -1; }
+    if (api->Memory_createFromFd(a.len, PROT_READ | PROT_WRITE, (int)a.fd, 0, &m->mem) || !m->mem) { m->mem = NULL; munmap(map, a.len); close((int)a.fd); return -1; }
+    m->map = map; m->fd = (int)a.fd;
+    return 0;
+}
 static int ahwb_alloc(NeuronAPI *api, CreateFromAHWB_t createAHWB, AhwbMem *m, size_t bytes) {
     memset(m, 0, sizeof(*m));
     m->bytes = bytes;
+    if (g_heap && kd_heap_alloc(api, m, bytes) == 0) return 0;
     if (!createAHWB) return -1;
     AHardwareBuffer_Desc desc = {0};
     desc.width = (uint32_t)bytes;
@@ -127,8 +150,17 @@ static int ahwb_alloc(NeuronAPI *api, CreateFromAHWB_t createAHWB, AhwbMem *m, s
 static void ahwb_free(NeuronAPI *api, AhwbMem *m) {
     if (m->mem) api->Memory_free(m->mem);
     if (m->buf) AHardwareBuffer_release(m->buf);
+    if (m->map) { munmap(m->map, (m->bytes + 4095) & ~4095ULL); close(m->fd); }
     memset(m, 0, sizeof(*m));
 }
+
+/* The buffer for the CPU, for usage */
+static int kd_lock(AhwbMem *m, uint64_t usage, void **p) {
+    m->cpu = 1;
+    if (m->map) { *p = m->map; return 0; }
+    return AHardwareBuffer_lock(m->buf, usage, -1, NULL, p);
+}
+static void kd_unlock(AhwbMem *m) { if (!m->map) AHardwareBuffer_unlock(m->buf, NULL); }
 
 /* ---------------- Neuron Model Builder ---------------- */
 typedef struct {
@@ -406,7 +438,7 @@ static int kd_probe_fp16_mdla(NeuronAPI *api, uint32_t l1_kb) {
  * where input is nearly pure noise; later steps on fine-tunes can legitimately have high top/bottom contrast). */
 static int kd_check_first_block_f16(const char *tag, int blk, AhwbMem *m, int row_off, int rows, int cols, int check_quads) {
     void *p = NULL;
-    if (AHardwareBuffer_lock(m->buf, AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN, -1, NULL, &p) != 0 || !p) return 0;
+    if (kd_lock(m, AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN, &p) != 0 || !p) return 0;
     const uint16_t *x = (const uint16_t *)p + (size_t)row_off * (size_t)cols;
     double rms[4] = {0}, mx[4] = {0}, hf[4] = {0};
     int nan_c[4] = {0};
@@ -442,7 +474,7 @@ static int kd_check_first_block_f16(const char *tag, int blk, AhwbMem *m, int ro
         if (hf[q] > max_hf) max_hf = hf[q];
         if (hf[q] < min_hf) min_hf = hf[q];
     }
-    AHardwareBuffer_unlock(m->buf, NULL);
+    kd_unlock(m);
 
     if (total_nan > 0 || max_rms < 1e-5 || max_abs > 60000.0) {
         LOGE("SANITY FAIL %s b%d: nan=%d max_rms=%.5f max_abs=%.1f | Q0(%.3f/%.1f) Q1(%.3f/%.1f) Q2(%.3f/%.1f) Q3(%.3f/%.1f)",
@@ -790,8 +822,248 @@ static int build_anima_block_model(
     return 0;
 }
 
+/* The same block (the same inputs in the same order, fp16, no mask) with the picture's rows in P parts, for several cores at once: every part's norms, products and
+ * feed-forward apart, the self-attention by head and by nq parts of the queries. GELU (tanh) as u sigmoid(u (2 b + 2 a^2 u^2)), the same function. T and T / nq whole, T % P == 0 */
+typedef struct { MBuilder *b; uint32_t act, f0, t1, beta1, axn, i0, i1, i2, i3, ax1, p102, csq, crms, ga, gb; } KdRows;
+static uint32_t kd_rows_shape(KdRows *k, uint32_t x, uint32_t shape, uint32_t a, uint32_t c, uint32_t d) {
+    uint32_t y = mb_f16_3d(k->b, a, c, d), in[2] = {x, shape};
+    mb_op(k->b, ANEURALNETWORKS_RESHAPE, 2, in, 1, &y);
+    return y;
+}
+static uint32_t kd_rows_turn(KdRows *k, uint32_t x, uint32_t a, uint32_t c, uint32_t d) {
+    uint32_t y = mb_f16_3d(k->b, a, c, d), in[2] = {x, k->p102};
+    mb_op(k->b, ANEURALNETWORKS_TRANSPOSE, 2, in, 1, &y);
+    return y;
+}
+/* x in P parts along axis (an operand); the parts' ids in out */
+static void kd_rows_split(KdRows *k, uint32_t x, uint32_t axis, uint32_t count, int P, uint32_t *out) {
+    if (P == 1) { out[0] = x; return; }
+    uint32_t in[3] = {x, axis, count};
+    mb_op(k->b, ANEURALNETWORKS_SPLIT, 3, in, (uint32_t)P, out);
+}
+/* P parts joined along axis (an operand): [.., a, c] or, H > 0, [H, a, c] */
+static uint32_t kd_rows_join(KdRows *k, const uint32_t *part, int P, uint32_t axis, uint32_t H, uint32_t a, uint32_t c) {
+    if (P == 1) return part[0];
+    uint32_t i[65], y = H ? mb_f16_3d(k->b, H, a, c) : mb_f16_2d(k->b, a, c);
+    for (int p = 0; p < P; p++) i[p] = part[p];
+    i[P] = axis;
+    mb_op(k->b, ANEURALNETWORKS_CONCATENATION, (uint32_t)P + 1, i, 1, &y);
+    return y;
+}
+/* Attention over TK keys, softmax(s) v as (exp(s - max) (v | 1)) with the sum of the last columns divided out; v and the ones carry 1/64: the sum over the keys stays in fp16.
+ * The keys in G parts, each part's product added up.
+ * kd_rows_kv: [H, TK, DH] keys and values by part and head (part * H + head), the ones joined; kd_rows_attn: [H, TQ, DH] queries in nq parts by head -> [TQ, H DH] (flat: that
+ * shape), mask [1, 1, TK] or KD_NONE added to the scores. shift: KD_NONE, or [H, TQ, 1] to take from the scores in the place of the largest; mx, sum: where not NULL, the
+ * largest (over 64 x the sum of 1 / 64) and that sum as [H, TQ, 1] */
+enum { KD_ROWS_MAX = 16384, KD_ONES = 16, KD_HEADS = 32, KD_KEYS = 2 };
+#define KD_NONE 0xFFFFFFFFu
+static void kd_rows_kv(KdRows *k, uint32_t kk, uint32_t v, uint32_t H, uint32_t TK, uint32_t DH, int G, uint32_t *kh, uint32_t *vo) {
+    MBuilder *b = k->b;
+    const uint32_t TG = TK / (uint32_t)G, ch = mb_i32(b, (int32_t)H), cg = mb_i32(b, G), od[3] = {1, TG, KD_ONES}, ones = mb_t(b, ANEURALNETWORKS_TENSOR_FLOAT16, 3, od);
+    static uint16_t ones_v[KD_ROWS_MAX * KD_ONES];      /* read while the graph is compiled */
+    if (TG > KD_ROWS_MAX || H > KD_HEADS || G > KD_KEYS || TK % (uint32_t)G) { b->err = -1; return; }
+    for (size_t i = 0; i < (size_t)TG * KD_ONES; i++) ones_v[i] = 0x2400;      /* 1/64 */
+    if (!b->err) b->err = b->api->Model_setOperandValue(b->mdl, (int32_t)ones, ones_v, (size_t)TG * KD_ONES * 2);
+    uint32_t kg[KD_KEYS], vg[KD_KEYS];
+    const uint32_t c64 = mb_const_f16_s(b, 1.0f / 64.0f, 3);
+    for (int g = 0; g < G && G > 1; g++) { kg[g] = mb_f16_3d(b, H, TG, DH); vg[g] = mb_f16_3d(b, H, TG, DH); }
+    kd_rows_split(k, kk, k->i1, cg, G, kg);
+    kd_rows_split(k, v, k->i1, cg, G, vg);
+    for (int g = 0; g < G; g++) {
+        uint32_t vh[KD_HEADS], *kh1 = kh + (uint32_t)g * H, i[3] = {kg[g], k->i0, ch};
+        const uint32_t vs = op_bin3(b, ANEURALNETWORKS_MUL, vg[g], c64, H, TG, DH, k->act);
+        for (uint32_t h = 0; h < H; h++) { kh1[h] = mb_f16_3d(b, 1, TG, DH); vh[h] = mb_f16_3d(b, 1, TG, DH); }
+        mb_op(b, ANEURALNETWORKS_SPLIT, 3, i, H, kh1);
+        i[0] = vs;
+        mb_op(b, ANEURALNETWORKS_SPLIT, 3, i, H, vh);
+        for (uint32_t h = 0; h < H; h++) {
+            const uint32_t j[3] = {vh[h], ones, k->i2}, y = mb_f16_3d(b, 1, TG, DH + KD_ONES);
+            mb_op(b, ANEURALNETWORKS_CONCATENATION, 3, j, 1, &y);
+            vo[(uint32_t)g * H + h] = y;
+        }
+    }
+}
+static uint32_t kd_rows_attn(KdRows *k, uint32_t q, const uint32_t *kh, const uint32_t *vo, uint32_t mask, uint32_t H, uint32_t TQ, uint32_t TK, uint32_t DH, int nq, int G, uint32_t flat, uint32_t shift, uint32_t *mx_out, uint32_t *sum_out) {
+    MBuilder *b = k->b;
+    const uint32_t W = DH + KD_ONES, QT = TQ / (uint32_t)nq, TG = TK / (uint32_t)G, ch = mb_i32(b, (int32_t)H), cq = mb_i32(b, nq);
+    int32_t a2[1] = {2}; const uint32_t ax2 = mb_i32_1d(b, a2, 1);
+    uint32_t qh[KD_HEADS], oh[KD_HEADS + 1], mg[KD_KEYS], sh[KD_HEADS], mh[KD_HEADS + 1];
+    for (uint32_t h = 0; h < H; h++) sh[h] = shift == KD_NONE ? KD_NONE : mb_f16_3d(b, 1, TQ, 1);
+    if (shift != KD_NONE) { uint32_t i[3] = {shift, k->i0, ch}; mb_op(b, ANEURALNETWORKS_SPLIT, 3, i, H, sh); }
+    if (mask != KD_NONE) { for (int g = 0; g < G && G > 1; g++) mg[g] = mb_f16_3d(b, 1, 1, TG); kd_rows_split(k, mask, k->i2, mb_i32(b, G), G, mg); }
+    for (uint32_t h = 0; h < H; h++) qh[h] = mb_f16_3d(b, 1, TQ, DH);
+    { uint32_t i[3] = {q, k->i0, ch}; mb_op(b, ANEURALNETWORKS_SPLIT, 3, i, H, qh); }
+    for (uint32_t h = 0; h < H; h++) {
+        uint32_t qp[65], op[65], sp[65], mp[65];
+        if (shift != KD_NONE) { for (int c = 0; c < nq && nq > 1; c++) sp[c] = mb_f16_3d(b, 1, QT, 1); kd_rows_split(k, sh[h], k->i1, cq, nq, sp); }
+        if (nq > 1) { for (int c = 0; c < nq; c++) qp[c] = mb_f16_3d(b, 1, QT, DH); uint32_t i[3] = {qh[h], k->i1, cq}; mb_op(b, ANEURALNETWORKS_SPLIT, 3, i, (uint32_t)nq, qp); } else qp[0] = qh[h];
+        for (int c = 0; c < nq; c++) {
+            uint32_t s[KD_KEYS], m = 0, sum = 0;
+            for (int g = 0; g < G; g++) {
+                s[g] = op_bmm3(b, qp[c], kh[(uint32_t)g * H + h], 1, QT, TG, k->f0, k->t1);
+                if (mask != KD_NONE) s[g] = op_bin3(b, ANEURALNETWORKS_ADD, s[g], mg[g], 1, QT, TG, k->act);
+                if (shift != KD_NONE) { m = sp[c]; continue; }
+                uint32_t mx = mb_f16_3d(b, 1, QT, 1), i[3] = {s[g], ax2, k->t1};
+                mb_op(b, ANEURALNETWORKS_REDUCE_MAX, 3, i, 1, &mx);
+                if (g) { uint32_t j[2] = {m, mx}; mx = mb_f16_3d(b, 1, QT, 1); mb_op(b, ANEURALNETWORKS_MAXIMUM, 2, j, 1, &mx); }
+                m = mx;
+            }
+            for (int g = 0; g < G; g++) {
+                const uint32_t d = op_bin3(b, ANEURALNETWORKS_SUB, s[g], m, 1, QT, TG, k->act), e = mb_f16_3d(b, 1, QT, TG);
+                mb_op(b, ANEURALNETWORKS_EXP, 1, &d, 1, &e);
+                const uint32_t y = op_bmm3(b, e, vo[(uint32_t)g * H + h], 1, QT, W, k->f0, k->f0);
+                sum = g ? op_bin3(b, ANEURALNETWORKS_ADD, sum, y, 1, QT, W, k->act) : y;
+            }
+            op[c] = sum;
+            mp[c] = m;
+        }
+        if (nq > 1) { op[nq] = k->i1; oh[h] = mb_f16_3d(b, 1, TQ, W); mb_op(b, ANEURALNETWORKS_CONCATENATION, (uint32_t)nq + 1, op, 1, &oh[h]); } else oh[h] = op[0];
+        if (mx_out) mh[h] = kd_rows_join(k, mp, nq, k->i1, 1, TQ, 1);
+    }
+    if (mx_out) { mh[H] = k->i0; *mx_out = mb_f16_3d(b, H, TQ, 1); mb_op(b, ANEURALNETWORKS_CONCATENATION, H + 1, mh, 1, mx_out); }
+    oh[H] = k->i0;
+    uint32_t all = mb_f16_3d(b, H, TQ, W), num = mb_f16_3d(b, H, TQ, DH), den = mb_f16_3d(b, H, TQ, 1);
+    mb_op(b, ANEURALNETWORKS_CONCATENATION, H + 1, oh, 1, &all);
+    int32_t b0[3] = {0, 0, 0}, z0[3] = {(int32_t)H, (int32_t)TQ, (int32_t)DH}, b1[3] = {0, 0, (int32_t)DH}, z1[3] = {(int32_t)H, (int32_t)TQ, 1};
+    { uint32_t i[3] = {all, mb_i32_1d(b, b0, 3), mb_i32_1d(b, z0, 3)}; mb_op(b, ANEURALNETWORKS_SLICE, 3, i, 1, &num); }
+    { uint32_t i[3] = {all, mb_i32_1d(b, b1, 3), mb_i32_1d(b, z1, 3)}; mb_op(b, ANEURALNETWORKS_SLICE, 3, i, 1, &den); }
+    if (sum_out) *sum_out = den;
+    const uint32_t tn = kd_rows_turn(k, op_bin3(b, ANEURALNETWORKS_DIV, num, den, H, TQ, DH, k->act), TQ, H, DH);
+    uint32_t r = mb_f16_2d(b, TQ, H * DH), i[2] = {tn, flat};
+    mb_op(b, ANEURALNETWORKS_RESHAPE, 2, i, 1, &r);
+    return r;
+}
+static void kd_rows_consts(KdRows *k, MBuilder *b, uint32_t D) {
+    int32_t a1[1] = {1}, p1[3] = {1, 0, 2};
+    k->b = b;
+    k->act = mb_i32(b, ANEURALNETWORKS_FUSED_NONE); k->f0 = mb_bool(b, 0); k->t1 = mb_bool(b, 1); k->beta1 = mb_f16_scalar(b, 1.0f); k->axn = mb_i32(b, -1);
+    k->i0 = mb_i32(b, 0); k->i1 = mb_i32(b, 1); k->i2 = mb_i32(b, 2); k->i3 = mb_i32(b, 3);
+    k->ax1 = mb_i32_1d(b, a1, 1); k->p102 = mb_i32_1d(b, p1, 3);
+    k->csq = mb_const_f16_s(b, sqrtf((float)D), 2); k->crms = mb_const_f16_s(b, 0.0625f, 3);
+}
+enum { KD_AN_NF = 4, KD_AN_MOST = 8 };
+/* From the self-attention's rows sa on, by part: its output product, the attention over the text, the feed-forward -> y. The inputs as build_anima_rows_model names them */
+static void anima_rows_rest(KdRows *k, uint32_t T, uint32_t C, uint32_t l1_kb, int P, const uint32_t *xp, const uint32_t *sa, uint32_t ctx, const uint32_t *sh, const uint32_t *sc, const uint32_t *gt, const uint32_t *nr, const uint32_t *w, const uint32_t *lns, uint32_t *y) {
+    enum { D = 2048, H = 16, DH = 128, NF = KD_AN_NF, FC = 8192 / NF };
+    MBuilder *b = k->b;
+    const uint32_t TP = T / (uint32_t)P;
+    const int cq_parts = kd_anima_pick_ca_nq(TP, C, l1_kb);
+    int32_t s_part[3] = {(int32_t)TP, H, DH}, s_ctx[3] = {(int32_t)C, H, DH}, s_flat[2] = {(int32_t)TP, D};
+    const uint32_t shp = mb_i32_1d(b, s_part, 3), shc = mb_i32_1d(b, s_ctx, 3), shf = mb_i32_1d(b, s_flat, 2);
+    k->ga = mb_const_f16_s(b, 0.188885f * 1.41421356f, 2); k->gb = mb_const_f16_s(b, 2.0f * 0.7978846f, 2);
+    /* the text's keys and values, once */
+    uint32_t c2[2] = {mb_f16_2d(b, C, D), mb_f16_2d(b, C, D)}, ci[3] = {op_bmm2(b, ctx, w[3], C, 2 * D, k->f0, k->t1), k->i1, k->i2};
+    mb_op(b, ANEURALNETWORKS_SPLIT, 3, ci, 2, c2);
+    for (int m = 0; m < 2; m++) c2[m] = kd_rows_turn(k, kd_rows_shape(k, c2[m], shc, C, H, DH), H, C, DH);
+    c2[0] = build_rms3(b, c2[0], nr[3], H, C, DH, k->act, k->axn, k->crms);
+    /* every part's way through the block */
+    for (int p = 0; p < P; p++) {
+        const uint32_t so = op_bmm2(b, sa[p], w[1], TP, D, k->f0, k->t1);
+        const uint32_t x1 = op_bin2(b, ANEURALNETWORKS_ADD, xp[p], op_bin2(b, ANEURALNETWORKS_MUL, so, gt[0], TP, D, k->act), TP, D, k->act);
+        const uint32_t h1 = build_ln_mod(b, x1, sh[1], sc[1], lns[1], TP, D, k->act, k->ax1, k->i1, k->axn, k->csq);
+        const uint32_t cq = build_rms3(b, kd_rows_turn(k, kd_rows_shape(k, op_bmm2(b, h1, w[2], TP, D, k->f0, k->t1), shp, TP, H, DH), H, TP, DH), nr[2], H, TP, DH, k->act, k->axn, k->crms);
+        const uint32_t ca = build_attn(b, cq, c2[0], c2[1], 0xFFFFFFFFu, H, TP, C, DH, cq_parts, k->act, k->f0, k->t1, k->beta1, k->axn, k->p102, shf, k->i0, k->i1);
+        const uint32_t x2 = op_bin2(b, ANEURALNETWORKS_ADD, x1, op_bin2(b, ANEURALNETWORKS_MUL, op_bmm2(b, ca, w[4], TP, D, k->f0, k->t1), gt[1], TP, D, k->act), TP, D, k->act);
+        const uint32_t h2 = build_ln_mod(b, x2, sh[2], sc[2], lns[2], TP, D, k->act, k->ax1, k->i1, k->axn, k->csq);
+        uint32_t sum = 0;
+        for (int f = 0; f < NF; f++) {
+            const uint32_t u = op_bmm2(b, h2, w[5 + f], TP, FC, k->f0, k->t1), au = op_bin2(b, ANEURALNETWORKS_MUL, u, k->ga, TP, FC, k->act);
+            const uint32_t z = op_bin2(b, ANEURALNETWORKS_MUL, u, op_bin2(b, ANEURALNETWORKS_ADD, k->gb, op_bin2(b, ANEURALNETWORKS_MUL, au, au, TP, FC, k->act), TP, FC, k->act), TP, FC, k->act);
+            const uint32_t s = mb_f16_2d(b, TP, FC);
+            mb_op(b, ANEURALNETWORKS_LOGISTIC, 1, &z, 1, &s);
+            const uint32_t d = op_bmm2(b, op_bin2(b, ANEURALNETWORKS_MUL, u, s, TP, FC, k->act), w[5 + NF + f], TP, D, k->f0, k->t1);
+            sum = f ? op_bin2(b, ANEURALNETWORKS_ADD, sum, d, TP, D, k->act) : d;
+        }
+        y[p] = op_bin2(b, ANEURALNETWORKS_ADD, x2, op_bin2(b, ANEURALNETWORKS_MUL, sum, gt[2], TP, D, k->act), TP, D, k->act);
+    }
+}
+/* The queries, keys and values of every part (its norm first), turned by their places -> [H, T, DH] each */
+static void anima_rows_qkv(KdRows *k, uint32_t T, int P, const uint32_t *xp, uint32_t co, uint32_t si, uint32_t sh, uint32_t sc, uint32_t lns, const uint32_t *nr, uint32_t wq, uint32_t out[3]) {
+    enum { D = 2048, H = 16, DH = 128 };
+    MBuilder *b = k->b;
+    const uint32_t TP = T / (uint32_t)P, cp = mb_i32(b, P);
+    int32_t s_part[3] = {(int32_t)TP, H, DH};
+    const uint32_t shp = mb_i32_1d(b, s_part, 3);
+    uint32_t cop[KD_AN_MOST], sip[KD_AN_MOST], part[3][KD_AN_MOST];
+    for (int p = 0; p < P && P > 1; p++) { cop[p] = mb_f16_3d(b, 1, TP, 64); sip[p] = mb_f16_3d(b, 1, TP, 64); }
+    kd_rows_split(k, co, k->i1, cp, P, cop); kd_rows_split(k, si, k->i1, cp, P, sip);
+    for (int p = 0; p < P; p++) {
+        const uint32_t h = build_ln_mod(b, xp[p], sh, sc, lns, TP, D, k->act, k->ax1, k->i1, k->axn, k->csq), qkv = op_bmm2(b, h, wq, TP, 3 * D, k->f0, k->t1);
+        uint32_t o[3] = {mb_f16_2d(b, TP, D), mb_f16_2d(b, TP, D), mb_f16_2d(b, TP, D)}, i[3] = {qkv, k->i1, k->i3};
+        mb_op(b, ANEURALNETWORKS_SPLIT, 3, i, 3, o);
+        for (int m = 0; m < 3; m++) {
+            o[m] = kd_rows_turn(k, kd_rows_shape(k, o[m], shp, TP, H, DH), H, TP, DH);
+            if (m < 2) o[m] = build_rope3(b, build_rms3(b, o[m], nr[m], H, TP, DH, k->act, k->axn, k->crms), cop[p], sip[p], H, TP, k->act, k->i2);
+            part[m][p] = o[m];
+        }
+    }
+    for (int m = 0; m < 3; m++) out[m] = kd_rows_join(k, part[m], P, k->i1, H, T, DH);
+}
+static int build_anima_rows_model(NeuronAPI *api, uint32_t T, uint32_t C, uint32_t l1_kb, int P, int own, NeuronModel **out_mdl, int *out_n_ops, int32_t **out_op_codes) {
+    enum { D = 2048, CD = 1024, H = 16, DH = 128, NF = KD_AN_NF, FC = 8192 / NF };
+    if (P < 1 || P > KD_AN_MOST || T % (uint32_t)P) return -1;
+    const uint32_t TP = T / (uint32_t)P;
+    const int nq = kd_anima_pick_nq(T, l1_kb);
+    MBuilder b; mb_init(&b, api);
+    KdRows k = { .b = &b };
+    uint32_t in[64]; int n = 0;
+    const uint32_t x = in[n++] = mb_f16_2d(&b, T, D), ctx = in[n++] = mb_f16_2d(&b, C, CD), co = in[n++] = mb_f16_3d(&b, 1, T, 64), si = in[n++] = mb_f16_3d(&b, 1, T, 64);
+    uint32_t sh[3], sc[3], gt[3], nr[4], w[5 + 2 * NF], lns[3];
+    for (int m = 0; m < 3; m++) { sh[m] = in[n++] = mb_f16_2d(&b, 1, D); sc[m] = in[n++] = mb_f16_2d(&b, 1, D); gt[m] = in[n++] = mb_f16_2d(&b, 1, D); }
+    for (int m = 0; m < 4; m++) nr[m] = in[n++] = mb_f16_3d(&b, 1, 1, DH);
+    const uint32_t wn[5] = {3 * D, D, D, 2 * D, D}, wk[5] = {D, D, D, CD, D};
+    for (int i = 0; i < 5 + 2 * NF; i++) w[i] = in[n++] = i < 5 ? mb_f16_2d(&b, wn[i], wk[i]) : i < 5 + NF ? mb_f16_2d(&b, FC, D) : mb_f16_2d(&b, D, FC);
+    for (int m = 0; m < 3; m++) lns[m] = in[n++] = mb_f16_2d(&b, 1, 1);
+
+    kd_rows_consts(&k, &b, D);
+    int32_t s_all[2] = {(int32_t)T, D};
+    const uint32_t sha = mb_i32_1d(&b, s_all, 2), cp = mb_i32(&b, P);
+    uint32_t xp[KD_AN_MOST], sa[KD_AN_MOST], y[KD_AN_MOST];
+    for (int p = 0; p < P && P > 1; p++) { xp[p] = mb_f16_2d(&b, TP, D); sa[p] = mb_f16_2d(&b, TP, D); }
+    kd_rows_split(&k, x, k.i0, cp, P, xp);
+    uint32_t j[3];
+    anima_rows_qkv(&k, T, P, xp, co, si, sh[0], sc[0], lns[0], nr, w[0], j);
+    const uint32_t Q = j[0], K = j[1], V = j[2];
+    uint32_t kh[KD_HEADS], vo[KD_HEADS];
+    if (own) kd_rows_kv(&k, K, V, H, T, DH, 1, kh, vo);
+    kd_rows_split(&k, own ? kd_rows_attn(&k, Q, kh, vo, KD_NONE, H, T, T, DH, nq, 1, sha, KD_NONE, NULL, NULL) : build_attn(&b, Q, K, V, 0xFFFFFFFFu, H, T, T, DH, nq, k.act, k.f0, k.t1, k.beta1, k.axn, k.p102, sha, k.i0, k.i1), k.i0, cp, P, sa);
+    anima_rows_rest(&k, T, C, l1_kb, P, xp, sa, ctx, sh, sc, gt, nr, w, lns, y);
+    const uint32_t out = kd_rows_join(&k, y, P, k.i0, 0, T, D);
+    api->Model_identifyInputsAndOutputs(b.mdl, (uint32_t)n, in, 1, &out);
+    const int r = b.err ? b.err : api->Model_finish(b.mdl);
+    if (r) { api->Model_free(b.mdl); mb_free_meta(&b); return r; }
+    *out_mdl = b.mdl;
+    if (out_n_ops) *out_n_ops = b.n_ops;
+    if (out_op_codes) { *out_op_codes = b.op_codes; b.op_codes = NULL; }
+    mb_free_meta(&b);
+    return 0;
+}
+
+/* 1: the NPU takes the graphs in parts and the hint for several cores; KD_ROWS and KD_CORES in kd_env.txt set them on another */
+static int kd_parts_known(const NeuronAPI *api) { return !strcmp(api->mdla_tag, "mdla51"); }
+static int kd_is55(const NeuronAPI *api) { return !strcmp(api->mdla_tag, "mdla55"); }
+static int kd_is61(const NeuronAPI *api) { return !strcmp(api->mdla_tag, "mdla61"); }
+/* Whether the buffers of the engine in dir come from the DMA heap */
+static int kd_heap_there(NeuronAPI *api, const char *dir) {
+    AhwbMem a;
+    memset(&a, 0, sizeof(a)); a.bytes = 4096;
+    if (!kd_read_knob(dir, "KD_HEAP", kd_is61(api)) || kd_heap_alloc(api, &a, a.bytes)) return 0;
+    ahwb_free(api, &a);
+    return 1;
+}
+
+/* The compiler's part of a graph, made once for a size and kept; g_making tells the app that it runs */
+static _Atomic int g_making = 0;
+static int kd_finish(NeuronAPI *api, NeuronCompilation *c) {
+    atomic_fetch_add(&g_making, 1);
+    const int r = api->Compilation_finish(c);
+    atomic_fetch_sub(&g_making, 1);
+    return r;
+}
+
 /* ---------------- Engine Instance ---------------- */
 static _Atomic int g_abort = 0;
+#include "kd_heads.inc"
 
 typedef struct KdAnimaLora KdAnimaLora;
 static void kd_anima_lora_free(KdAnimaLora *l);
@@ -809,6 +1081,11 @@ typedef struct {
     char wdir[512];
     int nb, T, C, fmt, use_w8a16, mlp_f, n_w, w_slots, sanity, step_count;
     int cur_T, cur_mask;
+    /* the block in graphs of their own (split: the real rows they are ready for, cur_T with the padding; 0 the one graph): queries, keys and values; the attention; the rest */
+    int split, no_split;
+    NeuronModel *mdl_s[2];
+    NeuronCompilation *cmp_s[2];
+    KdHeads hd;
     uint32_t l1_kb;
     _Atomic int done;
 
@@ -822,6 +1099,7 @@ typedef struct {
     /* On-the-fly LoRA state (NULL when no block LoRA is active -> byte-exact original path) */
     KdAnimaLora *lora;
     double step_lora_ms;
+    uint16_t vec[9 * 2048 + 4 * 128 + 3];      /* the block's vectors: 3 x (shift, scale, gate), the four RMS norms, the LayerNorm scale */
     int step_lora_blks;
 
     /* AHWB weights (w_slots=1 streaming or 2 double-buffered; 13 matrices for F=4, 21 for F=8) */
@@ -865,6 +1143,70 @@ static int kd_write_file_atomic(const char *path, const void *buf, size_t len) {
     return 0;
 }
 
+/* A file read by several threads in pieces of up to 1 MB (whole groups of 64 rows). A part is bytes as they are (K 0), or an fp16 matrix [N, K] in the file's tiles made row by row, whole or cut into
+ * parts columns, one buffer each */
+typedef struct { size_t off, bytes; int K, parts; void *dst[8]; } KdPart;
+typedef struct { int fd, direct, n; const KdPart *p; atomic_int next, err; } KdParts;
+enum { KD_PIECE = 1 << 20, KD_READERS = 6 };
+static size_t kd_piece(const KdPart *p) { const size_t group = (size_t)p->K * 128; return p->K && group <= KD_PIECE ? KD_PIECE / group * group : KD_PIECE; }
+static void *kd_parts_fn(void *a_) {
+    KdParts *a = (KdParts *)a_;
+    uint8_t *raw = NULL, *rows;
+    if (posix_memalign((void **)&raw, 4096, 2 * KD_PIECE)) { raw = NULL; atomic_store(&a->err, 1); }
+    rows = raw + KD_PIECE;
+    for (;;) {
+        int j = atomic_fetch_add(&a->next, 1), k = 0;
+        for (; k < a->n; k++) { const size_t z = kd_piece(&a->p[k]); const int c = (int)((a->p[k].bytes + z - 1) / z); if (j < c) break; j -= c; }
+        if (k == a->n || atomic_load(&a->err)) break;
+        const KdPart *p = &a->p[k];
+        const size_t z = kd_piece(p), at = (size_t)j * z, len = p->bytes - at < z ? p->bytes - at : z;
+        size_t got = 0;
+        const size_t from = p->off + at;
+        if (a->direct >= 0 && from % 4096 == 0) {      /* past the page cache */
+            const ssize_t r = pread(a->direct, raw, (len + 4095) & ~(size_t)4095, (off_t)from);
+            if (r > 0) got = (size_t)r < len ? (size_t)r & ~(size_t)4095 : len;
+        }
+        while (got < len) { const ssize_t r = pread(a->fd, raw + got, len - got, (off_t)(from + got)); if (r <= 0) break; got += (size_t)r; }
+        if (got < len) { atomic_store(&a->err, 1); break; }
+        if (!p->K) { memcpy((uint8_t *)p->dst[0] + at, raw, len); continue; }
+        const size_t row = (size_t)p->K * 2, group = row * 64;
+        for (size_t g = 0; g < len / group; g++) {
+            const size_t r0 = (at / group + g) * 64;
+            if (p->parts == 1) { kd_untile_group(raw + g * group, (uint16_t *)((uint8_t *)p->dst[0] + r0 * row), p->K); continue; }
+            const size_t col = row / (size_t)p->parts;
+            kd_untile_group(raw + g * group, (uint16_t *)rows, p->K);
+            for (int c = 0; c < p->parts; c++) for (size_t r = 0; r < 64; r++) memcpy((uint8_t *)p->dst[c] + (r0 + r) * col, rows + r * row + (size_t)c * col, col);
+        }
+    }
+    free(raw);
+    return NULL;
+}
+static int kd_read_parts(const char *path, const KdPart *p, int n) {
+    KdParts a = { .fd = open(path, O_RDONLY | O_CLOEXEC), .direct = open(path, O_RDONLY | O_CLOEXEC | O_DIRECT), .n = n, .p = p };
+    if (a.fd < 0) { if (a.direct >= 0) close(a.direct); return -1; }
+    pthread_t th[KD_READERS]; int nt = 0;
+    while (nt < KD_READERS - 1 && pthread_create(&th[nt], NULL, kd_parts_fn, &a) == 0) nt++;
+    kd_parts_fn(&a);
+    for (int i = 0; i < nt; i++) pthread_join(th[i], NULL);
+    close(a.fd);
+    if (a.direct >= 0) close(a.direct);
+    return atomic_load(&a.err) ? -2 : 0;
+}
+
+/* The graphs an older version kept in dir: files named prefix...bin that do not end in end */
+static void kd_forget_old(const char *dir, const char *prefix, const char *end) {
+    DIR *d = opendir(dir);
+    if (!d) return;
+    for (struct dirent *f; (f = readdir(d));) {
+        const size_t n = strlen(f->d_name), m = strlen(end);
+        char p[900];
+        if (strncmp(f->d_name, prefix, strlen(prefix)) || n < m || strcmp(f->d_name + n - 4, ".bin") || !strcmp(f->d_name + n - m, end)) continue;
+        snprintf(p, sizeof(p), "%s/%s", dir, f->d_name);
+        unlink(p);
+    }
+    closedir(d);
+}
+
 /* Read weights_b<blk>.f16 (fp16/q8/q4/i8) and unpack directly into locked AHWB buffers of slot */
 static int load_block_into_slot(DEng *e, int blk, int slot) {
     if (e->loaded_blk[slot] == blk) return 0;
@@ -872,20 +1214,22 @@ static int load_block_into_slot(DEng *e, int blk, int slot) {
     const int nf = e->mlp_f, FC = F / nf, n_w = e->n_w;
     char path[640];
     snprintf(path, sizeof(path), "%s/weights_b%d.f16", e->wdir[0] ? e->wdir : e->dir, blk);
-    if (read_exact(path, e->raw_wbuf, e->raw_wbytes) != 0) {
+    const KdAnimaLora *lora = kd_anima_lora_has_blk(e->lora, blk) ? e->lora : NULL;
+    const int straight = fmt == 0 && !lora && !e->use_w8a16;      /* read into the graph's matrices at once */
+    const KdPart whole = { 0, e->raw_wbytes, 0, 1, { e->raw_wbuf } };
+    if (!straight && kd_read_parts(path, &whole, 1) != 0) {
         LOGE("read failed: %s (expected %zu bytes, fmt=%d)", path, e->raw_wbytes, fmt);
         return -1;
     }
 
     void *dst[21] = {0};
     for (int i = 0; i < n_w; i++) {
-        if (AHardwareBuffer_lock(e->wmem[slot][i].buf, AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN, -1, NULL, &dst[i]) != 0 || !dst[i]) {
-            for (int j = 0; j < i; j++) AHardwareBuffer_unlock(e->wmem[slot][j].buf, NULL);
+        if (kd_lock(&e->wmem[slot][i], AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN, &dst[i]) != 0 || !dst[i]) {
+            for (int j = 0; j < i; j++) kd_unlock(&e->wmem[slot][j]);
             return -2;
         }
     }
     const uint8_t *p = e->raw_wbuf;
-    const KdAnimaLora *lora = kd_anima_lora_has_blk(e->lora, blk) ? e->lora : NULL;
     double lora_ms = 0.0;
     #define KD_APPLY_LORA_MAT(mat_idx, wptr, nrows, ncols) do { \
         if (lora) { \
@@ -895,7 +1239,19 @@ static int load_block_into_slot(DEng *e, int blk, int slot) {
         } \
     } while (0)
 
-    if (e->use_w8a16) {
+    if (straight) {
+        const size_t dd = (size_t)D * D * 2, mlp = (size_t)F * D * 2;
+        KdPart q[5 + 8 + 1] = {{ 0, 3 * dd, D, 1, { dst[0] } }, { 3 * dd, dd, D, 1, { dst[1] } }, { 4 * dd, dd, D, 1, { dst[2] } }, { 5 * dd, dd, CD, 1, { dst[3] } }, { 6 * dd, dd, D, 1, { dst[4] } }};
+        int n = 5;
+        for (int c = 0; c < nf; c++) q[n++] = (KdPart){ 7 * dd + (size_t)c * (mlp / nf), mlp / nf, D, 1, { dst[5 + c] } };
+        q[n] = (KdPart){ 7 * dd + mlp, mlp, F, nf, { 0 } };
+        for (int c = 0; c < nf; c++) q[n].dst[c] = dst[5 + nf + c];
+        if (kd_read_parts(path, q, n + 1)) {
+            for (int i = 0; i < n_w; i++) kd_unlock(&e->wmem[slot][i]);
+            LOGE("read failed: %s", path);
+            return -1;
+        }
+    } else if (e->use_w8a16) {
         int8_t *wqkv = (int8_t *)dst[0];
         int8_t *wckv = (int8_t *)dst[3];
         for (int q = 0; q < 3; q++) {
@@ -974,8 +1330,40 @@ static int load_block_into_slot(DEng *e, int blk, int slot) {
     }
     #undef KD_APPLY_LORA_MAT
     if (lora) { e->step_lora_ms += lora_ms; e->step_lora_blks++; }
-    for (int i = 0; i < n_w; i++) AHardwareBuffer_unlock(e->wmem[slot][i].buf, NULL);
+    for (int i = 0; i < n_w; i++) kd_unlock(&e->wmem[slot][i]);
     e->loaded_blk[slot] = blk;
+    return 0;
+}
+
+/* A run of the graph: rows from xmem[k] to the other one, the weights of w_slot, the vectors of e->vec. Every call of the NPU's runtime comes from the one thread */
+static int deng_bind(DEng *e, int k, int w_slot, NeuronExecution **out) {
+    enum { D = 2048, DH = 128 };
+    const size_t T = (size_t)e->cur_T;
+    const uint16_t *vec = e->vec;
+    NeuronExecution *x = NULL;
+    int n = 0, r = e->api.Execution_create(e->cmp, &x);
+    if (r) return r;
+    if (e->api.Execution_setBoostHint) e->api.Execution_setBoostHint(x, 100);
+    if (e->api.Execution_setPreference) e->api.Execution_setPreference(x, ANEURALNETWORKS_PREFER_SUSTAINED_SPEED);
+    r = e->api.Execution_setInputFromMemory(x, n++, NULL, e->xmem[k].mem, 0, T * D * 2);
+    if (!r) r = e->api.Execution_setInputFromMemory(x, n++, NULL, e->ctx_mem.mem, 0, e->ctx_mem.bytes);
+    if (!r) r = e->api.Execution_setInputFromMemory(x, n++, NULL, e->cos_mem.mem, 0, T * 64 * 2);
+    if (!r) r = e->api.Execution_setInputFromMemory(x, n++, NULL, e->sin_mem.mem, 0, T * 64 * 2);
+    if (!r && e->cur_mask) r = e->api.Execution_setInputFromMemory(x, n++, NULL, e->mask_mem.mem, 0, T * 2);
+    for (int m = 0; m < 9 && !r; m++) r = e->api.Execution_setInput(x, n++, NULL, vec + (size_t)m * D, D * 2);
+    for (int m = 0; m < 4 && !r; m++) r = e->api.Execution_setInput(x, n++, NULL, vec + 9 * D + (size_t)m * DH, DH * 2);
+    for (int w = 0; w < e->n_w && !r; w++) r = e->api.Execution_setInputFromMemory(x, n++, NULL, e->wmem[w_slot][w].mem, 0, e->wmem[w_slot][w].bytes);
+    if (e->use_w8a16) {
+        const int nf = e->mlp_f;
+        for (int w = 0; w < e->n_w && !r; w++) {
+            const size_t rows = w == 0 ? 3 * D : w == 3 ? 2 * D : w >= 5 && w < 5 + nf ? 8192 / nf : D;
+            r = e->api.Execution_setInput(x, n++, NULL, e->wsc[w_slot][w], rows * 2);
+        }
+    }
+    for (int m = 0; m < 3 && !r; m++) r = e->api.Execution_setInput(x, n++, NULL, vec + 9 * D + 4 * DH + m, 2);
+    if (!r) r = e->api.Execution_setOutputFromMemory(x, 0, NULL, e->xmem[k ^ 1].mem, 0, T * D * 2);
+    if (r) { e->api.Execution_free(x); return r; }
+    *out = x;
     return 0;
 }
 
@@ -986,52 +1374,53 @@ static void *prefetch_fn(void *a_) {
     return NULL;
 }
 
-/* 4-thread CPU embed: x[t, d] = sum_{k=0..67} pat[t, k] * wemb[d, k] -> fp16 */
-typedef struct { const float *pat, *w; uint16_t *out; int t0, t1, D; } EmbedJob;
-static void *embed_worker(void *a_) {
-    EmbedJob *j = (EmbedJob *)a_;
-    for (int t = j->t0; t < j->t1; t++) {
-        const float *pt = j->pat + (size_t)t * 68;
-        uint16_t *ot = j->out + (size_t)t * j->D;
-        for (int d = 0; d < j->D; d++) {
-            const float *wd = j->w + (size_t)d * 68;
-            float s = 0.f;
-            for (int k = 0; k < 68; k++) s += pt[k] * wd[k];
-            ot[d] = f2h(s);
-        }
-    }
+static inline float kd_dot_f32(const float *a, const float *b, int K);
+/* T rows given out 64 at a time to KD_ROW_THREADS threads */
+enum { KD_ROW_THREADS = 8, KD_ROW_PIECE = 64 };
+typedef struct KdRowJob { void (*fn)(const struct KdRowJob *, int t0, int t1); const void *in; void *out; const float *w, *v; int T, D; atomic_int next; } KdRowJob;
+static void *kd_row_fn(void *a_) {
+    KdRowJob *j = (KdRowJob *)a_;
+    for (int t; (t = atomic_fetch_add(&j->next, KD_ROW_PIECE)) < j->T;) j->fn(j, t, t + KD_ROW_PIECE < j->T ? t + KD_ROW_PIECE : j->T);
     return NULL;
 }
-
-/* 4-thread CPU final: res[t, n] = (LN(x[t]) * (1 + scale) + shift) @ wfin[n]^T */
-typedef struct { const uint16_t *x; const float *fmod, *w; float *res; int t0, t1, D; } FinalJob;
-static void *final_worker(void *a_) {
-    FinalJob *j = (FinalJob *)a_;
-    const float *shf = j->fmod, *scl = j->fmod + j->D;
+static void kd_row_go(KdRowJob *j) {
+    pthread_t th[KD_ROW_THREADS]; int n = 0;
+    atomic_store(&j->next, 0);
+    while (n < KD_ROW_THREADS - 1 && pthread_create(&th[n], NULL, kd_row_fn, j) == 0) n++;
+    kd_row_fn(j);
+    for (int i = 0; i < n; i++) pthread_join(th[i], NULL);
+}
+/* embed: x[t, d] = sum_{k=0..67} pat[t, k] * wemb[d, k] -> fp16 */
+static void embed_rows(const KdRowJob *j, int t0, int t1) {
+    for (int t = t0; t < t1; t++) {
+        const float *pt = (const float *)j->in + (size_t)t * 68;
+        uint16_t *ot = (uint16_t *)j->out + (size_t)t * j->D;
+        for (int d = 0; d < j->D; d++) ot[d] = f2h(kd_dot_f32(pt, j->w + (size_t)d * 68, 68));
+    }
+}
+/* final: res[t, n] = (LN(x[t]) * (1 + scale) + shift) @ wfin[n]^T; v: shift, scale */
+static void final_rows(const KdRowJob *j, int t0, int t1) {
+    const int D = j->D;
+    const float *shf = j->v, *scl = j->v + D;
     const float eps = 1e-6f / 256.f;
     float tmp[2048];
-    for (int t = j->t0; t < j->t1; t++) {
-        const uint16_t *xt = j->x + (size_t)t * j->D;
-        double sum = 0.0;
-        for (int d = 0; d < j->D; d++) { float v = h2f(xt[d]); tmp[d] = v; sum += v; }
-        float mean = (float)(sum / j->D);
-        double vsq = 0.0;
-        for (int d = 0; d < j->D; d++) { float c = tmp[d] - mean; tmp[d] = c; vsq += (double)c * c; }
-        float rstd = 1.0f / sqrtf((float)(vsq / j->D) + eps);
-        for (int d = 0; d < j->D; d++) tmp[d] = tmp[d] * rstd * (1.0f + scl[d]) + shf[d];
-        float *rt = j->res + (size_t)t * 64;
-        for (int n = 0; n < 64; n++) {
-            const float *wn = j->w + (size_t)n * j->D;
-            float s = 0.f;
-            for (int d = 0; d < j->D; d++) s += tmp[d] * wn[d];
-            rt[n] = s;
-        }
+    for (int t = t0; t < t1; t++) {
+        const uint16_t *xt = (const uint16_t *)j->in + (size_t)t * D;
+        float32x4_t s = vdupq_n_f32(0.f);
+        for (int d = 0; d < D; d += 4) { const float32x4_t v = vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(xt + d))); vst1q_f32(tmp + d, v); s = vaddq_f32(s, v); }
+        const float32x4_t mean = vdupq_n_f32(vaddvq_f32(s) / (float)D);
+        for (int d = 0; d < D; d += 4) vst1q_f32(tmp + d, vsubq_f32(vld1q_f32(tmp + d), mean));
+        const float rstd = 1.0f / sqrtf(kd_dot_f32(tmp, tmp, D) / (float)D + eps);
+        for (int d = 0; d < D; d++) tmp[d] = tmp[d] * rstd * (1.0f + scl[d]) + shf[d];
+        float *rt = (float *)j->out + (size_t)t * 64;
+        for (int n = 0; n < 64; n++) rt[n] = kd_dot_f32(tmp, j->w + (size_t)n * D, D);
     }
-    return NULL;
 }
 
+static void deng_split_free(DEng *e);
 static void deng_free(DEng *e) {
     if (!e) return;
+    kd_exec_drop(); g_heap = 0;
     for (int s = 0; s < 2; s++) {
         for (int i = 0; i < 21; i++) { ahwb_free(&e->api, &e->wmem[s][i]); free(e->wsc[s][i]); }
         ahwb_free(&e->api, &e->xmem[s]);
@@ -1042,22 +1431,23 @@ static void deng_free(DEng *e) {
     ahwb_free(&e->api, &e->mask_mem);
     if (e->cmp) e->api.Compilation_free(e->cmp);
     if (e->mdl) e->api.Model_free(e->mdl);
+    deng_split_free(e);
     kd_anima_lora_free(e->lora);
     free(e->wemb); free(e->wfin); free(e->wfin_base); free(e->norms_h); free(e->raw_wbuf); free(e->mlp_tmp);
     free(e);
 }
 
-/* Restore compiled MDLA block graph for (want_T, want_mask) from disk cache OR compile once and save */
-static int deng_ensure_graph(DEng *e, int want_T, int want_mask) {
-    if (e->cmp && e->cur_T == want_T && e->cur_mask == want_mask) return 0;
+/* Restore compiled MDLA block graph for (want_T, want_mask) from disk cache OR compile once and save.
+ * parts: the rows in that many parts (build_anima_rows_model), 0 the block as one */
+static int deng_graph_of(DEng *e, int want_T, int want_mask, int parts) {
     if (e->cmp) { e->api.Compilation_free(e->cmp); e->cmp = NULL; }
     if (e->mdl) { e->api.Model_free(e->mdl); e->mdl = NULL; }
     e->cur_T = 0; e->cur_mask = 0; e->cache_hit = 0; e->cache_bytes = 0;
 
     char cpath[640];
-    snprintf(cpath, sizeof(cpath), "%s/kd_anima_%s_l1%u_%s_t%d_c%d%s%s_v5.bin",
+    snprintf(cpath, sizeof(cpath), "%s/kd_anima_%s_l1%u_%s_t%d_c%d%s%s_p%d_v8.bin",
              e->dir, e->api.mdla_tag, e->l1_kb, e->use_w8a16 ? "w8a16" : "fp16",
-             want_T, e->C, want_mask ? "_m" : "", (e->mlp_f == 8) ? "_f8" : "");
+             want_T, e->C, want_mask ? "_m" : "", (e->mlp_f == 8) ? "_f8" : "", parts);
     double t0 = now_ms();
     int restored = 0;
     struct stat st;
@@ -1089,8 +1479,8 @@ static int deng_ensure_graph(DEng *e, int want_T, int want_mask) {
         t0 = now_ms();
         int n_ops = 0;
         int32_t *op_codes = NULL;
-        int r = build_anima_block_model(&e->api, (uint32_t)want_T, (uint32_t)e->C, want_mask, e->l1_kb, e->use_w8a16,
-                                        &e->mdl, &n_ops, &op_codes);
+        int r = parts ? build_anima_rows_model(&e->api, (uint32_t)want_T, (uint32_t)e->C, e->l1_kb, parts, kd_read_knob(e->dir, "KD_SM", 1), &e->mdl, &n_ops, &op_codes)
+                      : build_anima_block_model(&e->api, (uint32_t)want_T, (uint32_t)e->C, want_mask, e->l1_kb, e->use_w8a16, &e->mdl, &n_ops, &op_codes);
         if (!r) r = kd_check_model_supported(&e->api, e->mdl, op_codes, n_ops, "anima_blk");
         free(op_codes);
         const NeuronDevice *d = e->api.mdla;
@@ -1099,10 +1489,11 @@ static int deng_ensure_graph(DEng *e, int want_T, int want_mask) {
         if (!r && e->api.Compilation_setPriority) e->api.Compilation_setPriority(e->cmp, ANEURALNETWORKS_PRIORITY_HIGH);
         if (!r && e->api.Compilation_setL1MemorySizeKb) e->api.Compilation_setL1MemorySizeKb(e->cmp, e->l1_kb);
         if (!r && e->api.Compilation_setOptimizationString) e->api.Compilation_setOptimizationString(e->cmp, "--opt 3");
-        if (!r) r = e->api.Compilation_finish(e->cmp);
+        if (!r && e->api.Compilation_setOptimizationHint && kd_read_knob(e->dir, "KD_CORES", kd_parts_known(&e->api))) e->api.Compilation_setOptimizationHint(e->cmp, 1);
+        if (!r) r = kd_finish(&e->api, e->cmp);
         e->last_compile_ms = now_ms() - t0;
         if (r) {
-            LOGE("MDLA compile failed T=%d mask=%d rc=%d (%.0f ms)", want_T, want_mask, r, e->last_compile_ms);
+            LOGE("MDLA compile failed T=%d mask=%d parts=%d rc=%d (%.0f ms)", want_T, want_mask, parts, r, e->last_compile_ms);
             if (e->cmp) { e->api.Compilation_free(e->cmp); e->cmp = NULL; }
             if (e->mdl) { e->api.Model_free(e->mdl); e->mdl = NULL; }
             return r;
@@ -1122,9 +1513,133 @@ static int deng_ensure_graph(DEng *e, int want_T, int want_mask) {
     }
     e->cur_T = want_T;
     e->cur_mask = want_mask;
-    LOGI("graph T=%d mask=%d | %s %.1f ms (cache %.1f KB)",
-         want_T, want_mask, e->cache_hit ? "cache-restore" : "compile", e->last_compile_ms, e->cache_bytes / 1024.0);
+    LOGI("graph T=%d mask=%d parts=%d | %s %.1f ms (cache %.1f KB)",
+         want_T, want_mask, parts, e->cache_hit ? "cache-restore" : "compile", e->last_compile_ms, e->cache_bytes / 1024.0);
     return 0;
+}
+typedef struct { NeuronAPI *api; uint32_t T, C, l1_kb, heads; int P, rest; } KdAnimaArg;
+/* rest 0: x, cos, sin, shift, scale, two norms, w_qkv, the LayerNorm scale -> queries, keys, values [heads, T, 128]. rest 1: x, the attention's rows [T, heads 128], the text,
+ * gate, (shift, scale, gate) x 2, two norms, the twelve other matrices, two LayerNorm scales -> x */
+static int deng_split_build(void *a_, NeuronModel **m, int *n_ops, int32_t **op_codes) {
+    enum { D = 2048, CD = 1024, H = 16 };
+    const KdAnimaArg *a = (const KdAnimaArg *)a_;
+    const uint32_t T = a->T, TP = T / (uint32_t)a->P, groups = H / a->heads;
+    if (T % (uint32_t)a->P || a->P > KD_AN_MOST) return -1;
+    MBuilder b; mb_init(&b, a->api);
+    KdRows k;
+    memset(&k, 0, sizeof(k));
+    uint32_t in[48], out[3 * KD_HD_GROUPS], ao[KD_HD_GROUPS], xp[KD_AN_MOST], sa[KD_AN_MOST], y[KD_AN_MOST], w[5 + 2 * KD_AN_NF], v[7], nr[4], lns[3];
+    int n = 0, no = 0;
+    const uint32_t x = in[n++] = mb_f16_2d(&b, T, D);
+    uint32_t co = 0, si = 0, ctx = 0;
+    if (!a->rest) {
+        co = in[n++] = mb_f16_3d(&b, 1, T, 64); si = in[n++] = mb_f16_3d(&b, 1, T, 64);
+        for (int i = 0; i < 2; i++) v[i] = in[n++] = mb_f16_2d(&b, 1, D);
+        for (int i = 0; i < 2; i++) nr[i] = in[n++] = mb_f16_3d(&b, 1, 1, 128);
+        w[0] = in[n++] = mb_f16_2d(&b, 3 * D, D);
+        lns[0] = in[n++] = mb_f16_2d(&b, 1, 1);
+    } else {
+        for (uint32_t i = 0; i < groups; i++) ao[i] = in[n++] = mb_f16_2d(&b, T, a->heads * 128);
+        ctx = in[n++] = mb_f16_2d(&b, a->C, CD);
+        for (int i = 0; i < 7; i++) v[i] = in[n++] = mb_f16_2d(&b, 1, D);
+        for (int i = 2; i < 4; i++) nr[i] = in[n++] = mb_f16_3d(&b, 1, 1, 128);
+        w[1] = in[n++] = mb_f16_2d(&b, D, D); w[2] = in[n++] = mb_f16_2d(&b, D, D); w[3] = in[n++] = mb_f16_2d(&b, 2 * D, CD); w[4] = in[n++] = mb_f16_2d(&b, D, D);
+        for (int i = 0; i < KD_AN_NF; i++) w[5 + i] = in[n++] = mb_f16_2d(&b, 8192 / KD_AN_NF, D);
+        for (int i = 0; i < KD_AN_NF; i++) w[5 + KD_AN_NF + i] = in[n++] = mb_f16_2d(&b, D, 8192 / KD_AN_NF);
+        for (int i = 1; i < 3; i++) lns[i] = in[n++] = mb_f16_2d(&b, 1, 1);
+    }
+    kd_rows_consts(&k, &b, D);
+    const uint32_t cp = mb_i32(&b, a->P), cg = mb_i32(&b, (int32_t)groups);
+    for (int p = 0; p < a->P && a->P > 1; p++) xp[p] = mb_f16_2d(&b, TP, D);
+    kd_rows_split(&k, x, k.i0, cp, a->P, xp);
+    if (!a->rest) {
+        uint32_t j[3];
+        anima_rows_qkv(&k, T, a->P, xp, co, si, v[0], v[1], lns[0], nr, w[0], j);
+        no = 3 * (int)groups;
+        for (int i = 0; i < no && groups > 1; i++) out[i] = mb_f16_3d(&b, a->heads, T, 128);
+        for (int i = 0; i < 3; i++) kd_rows_split(&k, j[i], k.i0, cg, (int)groups, out + (uint32_t)i * groups);
+    } else {
+        const uint32_t sh[3] = {0, v[1], v[4]}, sc[3] = {0, v[2], v[5]}, gt[3] = {v[0], v[3], v[6]};
+        for (int p = 0; p < a->P && a->P > 1; p++) sa[p] = mb_f16_2d(&b, TP, D);
+        kd_rows_split(&k, kd_rows_join(&k, ao, (int)groups, k.i1, 0, T, D), k.i0, cp, a->P, sa);
+        anima_rows_rest(&k, T, a->C, a->l1_kb, a->P, xp, sa, ctx, sh, sc, gt, nr, w, lns, y);
+        out[no++] = kd_rows_join(&k, y, a->P, k.i0, 0, T, D);
+    }
+    a->api->Model_identifyInputsAndOutputs(b.mdl, (uint32_t)n, in, (uint32_t)no, out);
+    const int r = b.err ? b.err : a->api->Model_finish(b.mdl);
+    if (r) { a->api->Model_free(b.mdl); mb_free_meta(&b); return r; }
+    *m = b.mdl; *n_ops = b.n_ops; *op_codes = b.op_codes; b.op_codes = NULL;
+    mb_free_meta(&b);
+    return 0;
+}
+static void deng_split_free(DEng *e) {
+    kd_exec_drop();
+    for (int i = 0; i < 2; i++) kd_graph_free(&e->api, &e->mdl_s[i], &e->cmp_s[i]);
+    kd_heads_close(&e->hd);
+    e->split = 0;
+}
+enum { KD_AN_PAD = 256 };      /* the most rows kd_heads_pad adds to a picture's */
+/* The small graphs for valid rows, all or none */
+static int deng_split_ensure(DEng *e, int valid) {
+    if (e->split == valid) return 0;
+    if (e->no_split || e->use_w8a16 || e->mlp_f != KD_AN_NF || valid < 1024 || valid > e->T || !kd_read_knob(e->dir, "KD_SPLIT", kd_parts_known(&e->api) || kd_is55(&e->api) || kd_is61(&e->api))) return -1;
+    const int base = (valid + 3) & ~3, add = kd_heads_pad(base, e->l1_kb), T = base + add;
+    if (add < 0 || T > e->T + KD_AN_PAD) return -1;
+    if (e->split && e->hd.L == T) { e->split = valid; return 0; }
+    deng_split_free(e);
+    const double t0 = now_ms();
+    int r = kd_heads_open(&e->hd, &e->api, e->createAHWB, e->dir, "kd_anima", "_v8.bin", e->l1_kb, T, 16, e->nb);
+    for (int i = 0; i < 2 && !r; i++) {
+        KdAnimaArg a = { &e->api, (uint32_t)T, (uint32_t)e->C, e->l1_kb, (uint32_t)e->hd.heads, kd_read_knob(e->dir, i ? "KD_PR" : "KD_PQ", i && kd_is61(&e->api) ? 1 : T >= 2048 ? 4 : 2), i };
+        char path[800];
+        snprintf(path, sizeof(path), "%s/kd_anima_%s_l1%u_%s_t%d_c%d_a%d_v8.bin", e->dir, e->api.mdla_tag, e->l1_kb, i ? "o" : "q", T, e->C, e->hd.heads);
+        r = kd_graph(&e->api, path, i ? "rest" : "qkv", e->l1_kb, 1, deng_split_build, &a, &e->mdl_s[i], &e->cmp_s[i]);
+    }
+    if (r) { deng_split_free(e); e->no_split = 1; LOGI("anima: %d rows go through one graph (%d)", valid, r); return r; }
+    e->split = valid; e->cur_T = T; e->cur_mask = 0;
+    e->last_compile_ms = now_ms() - t0; e->cache_hit = e->last_compile_ms < 2000.0;
+    if (e->cmp) { e->api.Compilation_free(e->cmp); e->cmp = NULL; }
+    if (e->mdl) { e->api.Model_free(e->mdl); e->mdl = NULL; }
+    return 0;
+}
+/* A block through them: rows from xmem[k] to the other one, the weights of w_slot, the vectors of e->vec */
+static int deng_split_run(DEng *e, int block, int k, int w_slot, double *ms) {
+    enum { D = 2048 };
+    const size_t T = (size_t)e->cur_T, x_b = T * D * 2, g_b = T * (size_t)e->hd.heads * 256;
+    const uint16_t *v = e->vec, *nr = v + 9 * D, *ln = nr + 4 * 128;
+    KdBind in[48], out[3 * KD_HD_GROUPS];
+    int n = 0, no = 0;
+    in[n++] = kd_mem(&e->xmem[k], x_b); in[n++] = kd_mem(&e->cos_mem, T * 128); in[n++] = kd_mem(&e->sin_mem, T * 128);
+    in[n++] = kd_vals(v, D); in[n++] = kd_vals(v + D, D); in[n++] = kd_vals(nr, 128); in[n++] = kd_vals(nr + 128, 128);
+    in[n++] = kd_mem(&e->wmem[w_slot][0], e->wmem[w_slot][0].bytes); in[n++] = kd_vals(ln, 1);
+    for (int m = 0; m < 3; m++) for (int i = 0; i < e->hd.groups; i++) out[no++] = kd_mem(&e->hd.g[m][i], g_b);
+    int r = kd_exec(&e->api, e->cmp_s[0], "anima qkv", in, n, out, no, ms);
+    if (!r) r = kd_heads_run(&e->hd, block, ms);
+    if (r) return r;
+    n = 0;
+    in[n++] = kd_mem(&e->xmem[k], x_b);
+    for (int i = 0; i < e->hd.groups; i++) in[n++] = kd_mem(&e->hd.ao[i], g_b);
+    in[n++] = kd_mem(&e->ctx_mem, e->ctx_mem.bytes);
+    for (int i = 2; i < 9; i++) in[n++] = kd_vals(v + (size_t)i * D, D);
+    in[n++] = kd_vals(nr + 256, 128); in[n++] = kd_vals(nr + 384, 128);
+    for (int i = 1; i < e->n_w; i++) in[n++] = kd_mem(&e->wmem[w_slot][i], e->wmem[w_slot][i].bytes);
+    in[n++] = kd_vals(ln + 1, 1); in[n++] = kd_vals(ln + 2, 1);
+    out[0] = kd_mem(&e->xmem[k ^ 1], x_b);
+    return kd_exec(&e->api, e->cmp_s[1], "anima rest", in, n, out, 1, ms);
+}
+
+/* valid: the picture's rows; want_T, want_mask: how the one graph would take them */
+static int deng_ensure_graph(DEng *e, int valid, int want_T, int want_mask) {
+    const int keep = kd_read_knob(e->dir, "KD_KEEP", (kd_is55(&e->api) || (kd_is61(&e->api) && g_heap)) && (g_keep || read_mem_avail_mb() > 4500));
+    if (keep != g_keep) { kd_exec_drop(); g_keep = keep; }
+    if (deng_split_ensure(e, valid) == 0) return 0;
+    if (e->split) deng_split_free(e);
+    if (e->cmp && e->cur_T == want_T && e->cur_mask == want_mask) return 0;
+    int parts = kd_read_knob(e->dir, "KD_ROWS", kd_parts_known(&e->api) ? 4 : 0);
+    if (want_mask || e->use_w8a16 || e->mlp_f != 4 || want_T < 1024) parts = 0;
+    for (; parts >= 2; parts /= 2)
+        if (want_T % parts == 0 && deng_graph_of(e, want_T, 0, parts) == 0) return 0;
+    return deng_graph_of(e, want_T, want_mask, 0);
 }
 
 static void kd_vdec_mdla_drop(void);
@@ -1138,11 +1653,13 @@ static DEng *deng_open_impl(const char *dir, const char *wdir, int nb, int T, in
     e->loaded_blk[0] = -1; e->loaded_blk[1] = -1; e->last_kvalid = -1;
     snprintf(e->dir, sizeof(e->dir), "%s", dir);
     snprintf(e->wdir, sizeof(e->wdir), "%s", wdir ? wdir : "");
+    kd_forget_old(e->dir, "kd_anima_", "_v8.bin");
 
     if (neuron_api_load(&e->api) != 0 || !e->api.mdla) {
         LOGE("neuron_api_load failed or no mtk-mdla");
         free(e); return NULL;
     }
+    g_heap = kd_heap_there(&e->api, e->dir);
     e->createAHWB = (CreateFromAHWB_t)dlsym(e->api.lib, "NeuronMemory_createFromAHardwareBuffer");
     if (!e->createAHWB) { LOGE("missing NeuronMemory_createFromAHardwareBuffer"); free(e); return NULL; }
 
@@ -1210,11 +1727,11 @@ static DEng *deng_open_impl(const char *dir, const char *wdir, int nb, int T, in
         e->use_w8a16 = kd_probe_w8a16_bmm(&e->api, e->l1_kb);
     }
 
-    if (deng_ensure_graph(e, T, 0) != 0) {
+    if (deng_ensure_graph(e, T, T, 0) != 0) {
         if (e->use_w8a16) {
             LOGE("W8A16 graph compile failed -> falling back to FP16");
             e->use_w8a16 = 0;
-            if (deng_ensure_graph(e, T, 0) != 0) { deng_free(e); return NULL; }
+            if (deng_ensure_graph(e, T, T, 0) != 0) { deng_free(e); return NULL; }
         } else {
             deng_free(e); return NULL;
         }
@@ -1258,13 +1775,13 @@ static DEng *deng_open_impl(const char *dir, const char *wdir, int nb, int T, in
         }
     }
     for (int s = 0; s < 2; s++) {
-        if (ahwb_alloc(&e->api, e->createAHWB, &e->xmem[s], (size_t)T * D * 2) != 0) {
+        if (ahwb_alloc(&e->api, e->createAHWB, &e->xmem[s], (size_t)(T + KD_AN_PAD) * D * 2) != 0) {
             LOGE("AHWB xmem[%d] alloc failed", s); deng_free(e); return NULL;
         }
     }
     if (ahwb_alloc(&e->api, e->createAHWB, &e->ctx_mem, (size_t)C * CD * 2) != 0 ||
-        ahwb_alloc(&e->api, e->createAHWB, &e->cos_mem, (size_t)T * 64 * 2) != 0 ||
-        ahwb_alloc(&e->api, e->createAHWB, &e->sin_mem, (size_t)T * 64 * 2) != 0 ||
+        ahwb_alloc(&e->api, e->createAHWB, &e->cos_mem, (size_t)(T + KD_AN_PAD) * 64 * 2) != 0 ||
+        ahwb_alloc(&e->api, e->createAHWB, &e->sin_mem, (size_t)(T + KD_AN_PAD) * 64 * 2) != 0 ||
         ahwb_alloc(&e->api, e->createAHWB, &e->mask_mem, (size_t)T * 2) != 0) {
         LOGE("AHWB aux alloc failed"); deng_free(e); return NULL;
     }
@@ -1304,8 +1821,8 @@ static int deng_step_impl(
             want_mask = (kvalid < want_T) ? 1 : 0;
         }
     }
-    if (deng_ensure_graph(e, want_T, want_mask) != 0) return -5;
-    const int T = e->cur_T;
+    if (deng_ensure_graph(e, kvalid > 0 && kvalid <= maxT ? kvalid : maxT, want_T, want_mask) != 0) return -5;
+    const int T = e->split ? e->split : e->cur_T, pad = e->cur_T - T;      /* the picture's rows, and the empty ones after them */
 
     /* Prefetch block 0 in background while doing embed + aux input updates */
     PrefetchArg pf0 = { e, 0, 0, 0 };
@@ -1317,10 +1834,10 @@ static int deng_step_impl(
     uint64_t ch = hash_f32(ctx, (size_t)C * CD);
     if (ch != e->ctx_hash) {
         void *p = NULL;
-        if (AHardwareBuffer_lock(e->ctx_mem.buf, AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN, -1, NULL, &p) == 0 && p) {
+        if (kd_lock(&e->ctx_mem, AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN, &p) == 0 && p) {
             uint16_t *dst = (uint16_t *)p;
             for (size_t i = 0; i < (size_t)C * CD; i++) dst[i] = f2h(ctx[i]);
-            AHardwareBuffer_unlock(e->ctx_mem.buf, NULL);
+            kd_unlock(&e->ctx_mem);
             e->ctx_hash = ch;
         }
     }
@@ -1328,59 +1845,53 @@ static int deng_step_impl(
     uint64_t rh = hash_f32(cs, (size_t)T * 64) ^ (hash_f32(sn, (size_t)T * 64) * 1099511628211ULL) ^ (uint64_t)T;
     if (rh != e->rope_hash) {
         void *pc = NULL, *ps = NULL;
-        if (AHardwareBuffer_lock(e->cos_mem.buf, AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN, -1, NULL, &pc) == 0 && pc) {
+        if (kd_lock(&e->cos_mem, AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN, &pc) == 0 && pc) {
             uint16_t *dc = (uint16_t *)pc;
             for (size_t i = 0; i < (size_t)T * 64; i++) dc[i] = f2h(cs[i]);
-            AHardwareBuffer_unlock(e->cos_mem.buf, NULL);
+            for (size_t i = (size_t)T * 64; i < (size_t)(T + pad) * 64; i++) dc[i] = 0x3C00;
+            kd_unlock(&e->cos_mem);
         }
-        if (AHardwareBuffer_lock(e->sin_mem.buf, AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN, -1, NULL, &ps) == 0 && ps) {
+        if (kd_lock(&e->sin_mem, AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN, &ps) == 0 && ps) {
             uint16_t *ds = (uint16_t *)ps;
             for (size_t i = 0; i < (size_t)T * 64; i++) ds[i] = f2h(sn[i]);
-            AHardwareBuffer_unlock(e->sin_mem.buf, NULL);
+            memset(ds + (size_t)T * 64, 0, (size_t)pad * 128);
+            kd_unlock(&e->sin_mem);
         }
         e->rope_hash = rh;
     }
     /* Update SA key-padding mask AHWB only if masked graph is active */
     if (e->cur_mask && kvalid != e->last_kvalid) {
         void *pm = NULL;
-        if (AHardwareBuffer_lock(e->mask_mem.buf, AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN, -1, NULL, &pm) == 0 && pm) {
+        if (kd_lock(&e->mask_mem, AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN, &pm) == 0 && pm) {
             uint16_t *dm = (uint16_t *)pm;
             uint16_t zero_h = f2h(0.0f), neg_h = f2h(-10000.0f);
             for (int t = 0; t < T; t++) dm[t] = (t < kvalid) ? zero_h : neg_h;
-            AHardwareBuffer_unlock(e->mask_mem.buf, NULL);
+            kd_unlock(&e->mask_mem);
             e->last_kvalid = kvalid;
         }
     }
 
-    /* CPU 4-thread embed -> xmem[0] */
+    /* CPU embed -> xmem[0] */
     double te0 = now_ms();
     void *x0_ptr = NULL;
-    if (AHardwareBuffer_lock(e->xmem[0].buf, AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN, -1, NULL, &x0_ptr) != 0 || !x0_ptr) {
+    if (kd_lock(&e->xmem[0], AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN, &x0_ptr) != 0 || !x0_ptr) {
         if (pf0_active) pthread_join(th0, NULL);
         return -3;
     }
-    {
-        pthread_t wth[4]; EmbedJob ej[4];
-        for (int k = 0; k < 4; k++) {
-            ej[k] = (EmbedJob){ pat, e->wemb, (uint16_t *)x0_ptr, T * k / 4, T * (k + 1) / 4, D };
-            pthread_create(&wth[k], NULL, embed_worker, &ej[k]);
-        }
-        for (int k = 0; k < 4; k++) pthread_join(wth[k], NULL);
+    KdRowJob ej = { .fn = embed_rows, .in = pat, .out = x0_ptr, .w = e->wemb, .T = T, .D = D };
+    kd_row_go(&ej);
+    if (e->split) {
+        memset((uint16_t *)x0_ptr + (size_t)T * D, 0, (size_t)pad * D * 2);
+        for (int t = 0; t < e->cur_T; t++) e->hd.valid[t] = t < T;
+        kd_heads_step(&e->hd, ch ^ rh, hash_f32(mods, (size_t)9 * D) | 1);
+        if (kd_heads_mask(&e->hd)) { kd_unlock(&e->xmem[0]); if (pf0_active) pthread_join(th0, NULL); return -3; }
     }
-    AHardwareBuffer_unlock(e->xmem[0].buf, NULL);
+    kd_unlock(&e->xmem[0]);
     double embed_ms = now_ms() - te0;
 
     if (pf0_active) { pthread_join(th0, NULL); if (pf0.err) return -2; }
 
     /* Run all nb blocks on MDLA (double-buffered prefetch when w_slots==2, streaming when w_slots==1) */
-    uint16_t sh_h[3][2048], sc_h[3][2048], gt_h[3][2048];
-    const size_t x_bytes = (size_t)T * D * 2;
-    const size_t rope_bytes = (size_t)T * 64 * 2;
-    const int nf = e->mlp_f, FC = 8192 / nf, n_w = e->n_w;
-    uint32_t wn_rows[21];
-    wn_rows[0] = 3 * D; wn_rows[1] = D; wn_rows[2] = D; wn_rows[3] = 2 * D; wn_rows[4] = D;
-    for (int c = 0; c < nf; c++) wn_rows[5 + c] = (uint32_t)FC;
-    for (int c = 0; c < nf; c++) wn_rows[5 + nf + c] = D;
     double mdla_ms = 0.0, wait_ms = 0.0;
     int err = 0;
 
@@ -1403,53 +1914,28 @@ static int deng_step_impl(
         pthread_t thn;
         if (do_pf) pthread_create(&thn, NULL, prefetch_fn, &pfn);
 
-        /* Prepare block i fp16 modulations (shift, 1+scale, gate/16) */
+        /* Block i's vectors (shift, 1 + scale, gate / 16; the four RMS norms; the LayerNorm scale) */
+        uint16_t *vec = e->vec;
         const float *bm = mods + (size_t)i * 9 * D;
-        for (int m = 0; m < 3; m++) {
-            for (int d = 0; d < D; d++) {
-                sh_h[m][d] = f2h(bm[(m * 3 + 0) * D + d]);
-                sc_h[m][d] = f2h(1.0f + bm[(m * 3 + 1) * D + d]);
-                gt_h[m][d] = f2h(bm[(m * 3 + 2) * D + d] / 16.0f);
-            }
+        for (int m = 0; m < 9; m++) {
+            uint16_t *o = vec + (size_t)m * D;
+            for (int d = 0; d < D; d++) o[d] = f2h(m % 3 == 1 ? 1.0f + bm[m * D + d] : m % 3 == 2 ? bm[m * D + d] / 16.0f : bm[m * D + d]);
         }
-        const uint16_t *nrm = e->norms_h + (size_t)i * 4 * DH;
+        memcpy(vec + 9 * D, e->norms_h + (size_t)i * 4 * DH, (size_t)4 * DH * 2);
+        for (int m = 0; m < 3; m++) vec[9 * D + 4 * DH + m] = f2h((i < 2) ? 1.0f : 0.03125f);
 
-        NeuronExecution *exe = NULL;
-        err = e->api.Execution_create(e->cmp, &exe);
-        if (!err && e->api.Execution_setBoostHint) e->api.Execution_setBoostHint(exe, 100);
-        if (!err && e->api.Execution_setPreference) e->api.Execution_setPreference(exe, ANEURALNETWORKS_PREFER_SUSTAINED_SPEED);
-        int idx = 0;
-        if (!err) err = e->api.Execution_setInputFromMemory(exe, idx++, NULL, e->xmem[x_in].mem, 0, x_bytes);
-        if (!err) err = e->api.Execution_setInputFromMemory(exe, idx++, NULL, e->ctx_mem.mem, 0, e->ctx_mem.bytes);
-        if (!err) err = e->api.Execution_setInputFromMemory(exe, idx++, NULL, e->cos_mem.mem, 0, rope_bytes);
-        if (!err) err = e->api.Execution_setInputFromMemory(exe, idx++, NULL, e->sin_mem.mem, 0, rope_bytes);
-        if (!err && e->cur_mask) err = e->api.Execution_setInputFromMemory(exe, idx++, NULL, e->mask_mem.mem, 0, (size_t)T * 2);
-        for (int m = 0; m < 3 && !err; m++) {
-            err = e->api.Execution_setInput(exe, idx++, NULL, sh_h[m], D * 2);
-            if (!err) err = e->api.Execution_setInput(exe, idx++, NULL, sc_h[m], D * 2);
-            if (!err) err = e->api.Execution_setInput(exe, idx++, NULL, gt_h[m], D * 2);
+        /* a run that failed is made once more: its rows are still there */
+        if (e->split) err = deng_split_run(e, i, x_in, w_slot, &mdla_ms);
+        else for (int tries = 0; tries < 2; tries++) {
+            NeuronExecution *exe = NULL;
+            err = deng_bind(e, x_in, w_slot, &exe);
+            const double tm0 = now_ms();
+            if (!err) err = e->api.Execution_compute(exe);
+            mdla_ms += now_ms() - tm0;
+            if (exe) e->api.Execution_free(exe);
+            if (!err) break;
+            LOGE("block %d failed rc=%d%s", i, err, tries ? "" : ", once more");
         }
-        for (int m = 0; m < 4 && !err; m++) {
-            err = e->api.Execution_setInput(exe, idx++, NULL, nrm + m * DH, DH * 2);
-        }
-        for (int w = 0; w < n_w && !err; w++) {
-            err = e->api.Execution_setInputFromMemory(exe, idx++, NULL, e->wmem[w_slot][w].mem, 0, e->wmem[w_slot][w].bytes);
-        }
-        if (e->use_w8a16) {
-            for (int w = 0; w < n_w && !err; w++) {
-                err = e->api.Execution_setInput(exe, idx++, NULL, e->wsc[w_slot][w], (size_t)wn_rows[w] * 2);
-            }
-        }
-        uint16_t lns_h = f2h((i < 2) ? 1.0f : 0.03125f);
-        for (int m = 0; m < 3 && !err; m++) {
-            err = e->api.Execution_setInput(exe, idx++, NULL, &lns_h, 2);
-        }
-        if (!err) err = e->api.Execution_setOutputFromMemory(exe, 0, NULL, e->xmem[x_out].mem, 0, x_bytes);
-
-        double tm0 = now_ms();
-        if (!err) err = e->api.Execution_compute(exe);
-        mdla_ms += now_ms() - tm0;
-        if (exe) e->api.Execution_free(exe);
 
         double tw0 = now_ms();
         if (do_pf) { pthread_join(thn, NULL); if (!err && pfn.err) err = -2; }
@@ -1464,26 +1950,20 @@ static int deng_step_impl(
 
     if (err) return err;
 
-    /* CPU 4-thread final -> res[T, 64] */
+    /* CPU final -> res[T, 64] */
     double tf0 = now_ms();
     int fin_slot = nb & 1;
     void *xf_ptr = NULL;
-    if (AHardwareBuffer_lock(e->xmem[fin_slot].buf, AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN, -1, NULL, &xf_ptr) != 0 || !xf_ptr) return -4;
-    {
-        pthread_t wth[4]; FinalJob fj[4];
-        for (int k = 0; k < 4; k++) {
-            fj[k] = (FinalJob){ (const uint16_t *)xf_ptr, fmod, e->wfin, res, T * k / 4, T * (k + 1) / 4, D };
-            pthread_create(&wth[k], NULL, final_worker, &fj[k]);
-        }
-        for (int k = 0; k < 4; k++) pthread_join(wth[k], NULL);
-    }
-    AHardwareBuffer_unlock(e->xmem[fin_slot].buf, NULL);
+    if (kd_lock(&e->xmem[fin_slot], AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN, &xf_ptr) != 0 || !xf_ptr) return -4;
+    KdRowJob fj = { .fn = final_rows, .in = xf_ptr, .out = res, .w = e->wfin, .v = fmod, .T = T, .D = D };
+    kd_row_go(&fj);
+    kd_unlock(&e->xmem[fin_slot]);
     if (T < maxT) memset(res + (size_t)T * 64, 0, (size_t)(maxT - T) * 64 * sizeof(float));
     double final_ms = now_ms() - tf0;
 
     e->step_count++;
-    LOGI("anima step (T=%d mask=%d): total %.2fs (mdla %.2fs = %.1f ms/blk, io_wait %.1f ms, embed %.1f ms, final %.1f ms) | avail=%lld MB rss=%lld MB",
-         T, e->cur_mask, (now_ms() - ts0) / 1e3, mdla_ms / 1e3, mdla_ms / nb, wait_ms, embed_ms, final_ms,
+    LOGI("anima step (T=%d + %d mask=%d, %d exact runs, %d rows by the CPU): total %.2fs (mdla %.2fs = %.1f ms/blk, io_wait %.1f ms, embed %.1f ms, final %.1f ms) | avail=%lld MB rss=%lld MB",
+         T, pad, e->cur_mask, e->hd.exact_runs, e->hd.rows_fixed, (now_ms() - ts0) / 1e3, mdla_ms / 1e3, mdla_ms / nb, wait_ms, embed_ms, final_ms,
          read_mem_avail_mb(), read_rss_mb());
     if (e->lora) kd_anima_lora_log_step(e->lora, e->step_lora_ms, e->step_lora_blks, e->w_slots);
     return 0;
@@ -1557,6 +2037,11 @@ JNIEXPORT jint JNICALL Java_dev_kroma_open_DEngine_nProgress(JNIEnv *env, jclass
 JNIEXPORT void JNICALL Java_dev_kroma_open_DEngine_nClose(JNIEnv *env, jclass cls, jlong jh) {
     (void)env; (void)cls;
     deng_free((DEng *)(intptr_t)jh);
+}
+
+JNIEXPORT jboolean JNICALL Java_dev_kroma_open_DEngine_nMaking(JNIEnv *env, jclass cls) {
+    (void)env; (void)cls;
+    return atomic_load(&g_making) != 0;
 }
 
 JNIEXPORT void JNICALL Java_dev_kroma_open_DEngine_nAbort(JNIEnv *env, jclass cls, jint v) {
@@ -1634,6 +2119,7 @@ done:
 #define KD_VDEC_HAS_MDLA 1
 #include "kd_kte.inc"
 #include "kd_vdec.inc"
+#include "kd_venc.inc"
 #include "kd_vdec_mdla.inc"
 #include "kd_klein.inc"
 #include "kd_lbake.inc"

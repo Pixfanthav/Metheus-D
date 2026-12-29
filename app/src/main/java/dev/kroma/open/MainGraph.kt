@@ -146,7 +146,7 @@ internal fun MainActivity.editNode(n: Graph.Node, done: () -> Unit) {
             run {
                 box.addView(row(numCol("cfg", "CFG", true), numCol("shift", "Shift", true)))
                 (if (gm == "moss") Advanced.SAMPLERS_MOSS else Advanced.SAMPLERS).let { sl -> pick("sampler", tr(R.string.sampler), sl, sl.map { samplerLabel(it) }, perRow = 2) }
-                (if (gm == "krea") Advanced.SCHEDULERS_KREA else Advanced.SCHEDULERS).let { sl -> pick("scheduler", tr(R.string.scheduler), sl, sl.map { Advanced.schedLabel(it) }) }
+                (when (gm) { "krea" -> Advanced.SCHEDULERS_KREA; "klein", "klein9" -> Advanced.SCHEDULERS_KLEIN; else -> Advanced.SCHEDULERS }).let { sl -> pick("scheduler", tr(R.string.scheduler), sl, sl.map { Advanced.schedLabel(it) }) }
             }
         }
         "startimg" -> {

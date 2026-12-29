@@ -70,6 +70,7 @@ typedef struct {
     int (*Compilation_setPriority)(NeuronCompilation *, int32_t);
     int (*Compilation_setOptimizationString)(NeuronCompilation *, const char *);
     int (*Compilation_setL1MemorySizeKb)(NeuronCompilation *, uint32_t);
+    int (*Compilation_setOptimizationHint)(NeuronCompilation *, uint32_t);     /* 1: one execution spread over the NPU's cores */
     int (*Compilation_finish)(NeuronCompilation *);
     void (*Compilation_free)(NeuronCompilation *);
     int (*Compilation_getCompiledNetworkSize)(NeuronCompilation *, size_t *);
@@ -85,6 +86,7 @@ typedef struct {
     int (*Execution_setPriority)(NeuronExecution *, int32_t);
     int (*Execution_setBoostHint)(NeuronExecution *, uint8_t);
     int (*Execution_compute)(NeuronExecution *);
+    int (*Execution_setReusable)(NeuronExecution *, bool);
 
     int (*Memory_createFromFd)(size_t, int, int, size_t, NeuronMemory **);
     void (*Memory_free)(NeuronMemory *);
@@ -142,6 +144,7 @@ static int neuron_api_load(NeuronAPI *api) {
     NLOAD_OPT(Compilation_setPriority, "NeuronCompilation_setPriority");
     NLOAD_OPT(Compilation_setOptimizationString, "NeuronCompilation_setOptimizationString");
     NLOAD_OPT(Compilation_setL1MemorySizeKb, "NeuronCompilation_setL1MemorySizeKb");
+    NLOAD_OPT(Compilation_setOptimizationHint, "NeuronCompilation_setOptimizationHint");
     NLOAD_REQ(Compilation_finish, "NeuronCompilation_finish");
     NLOAD_REQ(Compilation_free, "NeuronCompilation_free");
     NLOAD_OPT(Compilation_getCompiledNetworkSize, "NeuronCompilation_getCompiledNetworkSize");
@@ -157,6 +160,7 @@ static int neuron_api_load(NeuronAPI *api) {
     NLOAD_OPT(Execution_setPriority, "NeuronExecution_setPriority");
     NLOAD_OPT(Execution_setBoostHint, "NeuronExecution_setBoostHint");
     NLOAD_REQ(Execution_compute, "NeuronExecution_compute");
+    NLOAD_OPT(Execution_setReusable, "NeuronExecution_setReusable");
 
     NLOAD_OPT(Memory_createFromFd, "NeuronMemory_createFromFd");
     NLOAD_OPT(Memory_free, "NeuronMemory_free");

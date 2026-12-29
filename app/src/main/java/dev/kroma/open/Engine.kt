@@ -341,12 +341,13 @@ class Engine private constructor(private var h: Long, private val isMdla: Boolea
         /** vdec at any size: past [VDEC_WHOLE] pixels a side (the DSP's address space) overlapping tiles, blended with linear ramps. z [C x H x W] */
         const val VDEC_WHOLE = 1408
         fun vdecAny(dir: File, z: FloatArray, C: Int, H: Int, W: Int, times: IntArray = IntArray(32), qwen: Boolean = false, whole: Int = VDEC_WHOLE): IntArray? {
-            val wLim = if (arch(Chip.detect()) == "mdla") minOf(whole, 640) else whole
+            // Dimensity makes its graphs for one size of tile: always the same one, whatever the shape of the picture
+            val npu = arch(Chip.detect()) == "mdla"; val wLim = if (npu) minOf(whole, 576) else whole
             if (8 * maxOf(H, W) <= wLim) return vdec(dir, z, H, W, times, qwen)
             // the fewest tiles that fit [wLim] (each side on its own), the same size, in 8s: 2048 x 2048 is 2 x 2 tiles of 1088 (it was
             // 3 x 3 of 1024, 29 s of VAE)
             val OV = 16; val T = wLim / 8
-            fun tile(n: Int): Int { if (n <= T) return n; val k = (n - OV + T - OV - 1) / (T - OV); return minOf(T, ((n + (k - 1) * OV + k - 1) / k + 7) / 8 * 8) }
+            fun tile(n: Int): Int { if (n <= T || npu) return minOf(n, T); val k = (n - OV + T - OV - 1) / (T - OV); return minOf(T, ((n + (k - 1) * OV + k - 1) / k + 7) / 8 * 8) }
             val Th = tile(H); val Tw = tile(W)
             fun starts(n: Int, t: Int) = buildList { var p = 0; while (true) { if (p + t >= n) { add(n - t); break }; add(p); p += t - OV } }
             fun ramp(n: Int, first: Boolean, last: Boolean) = FloatArray(n) { i -> var a = 1f; val o = OV * 8f
@@ -409,7 +410,11 @@ class Engine private constructor(private var h: Long, private val isMdla: Boolea
         }
         interface XlStep { fun step(i: Int, n: Int): Boolean }
         /** FLUX.2's VAE encoder on the DSP (fvenc.w in [dir]): rgb [3 x H x W] in -1..1, W a multiple of 256, H of 16 -> mean [32 x H/8 x W/8]; 0 when done */
-        fun fvEnc(dir: String, rgb: FloatArray, H: Int, W: Int, mean: FloatArray): Int { if (!loaded) return -1; val a = arch(Chip.detect()) ?: return -1; return runCatching { nFvEnc(a, dir, rgb, H, W, mean) }.getOrDefault(-1) }
+        fun fvEnc(dir: String, rgb: FloatArray, H: Int, W: Int, mean: FloatArray): Int { val a = arch(Chip.detect()) ?: return -1
+            if (a == "mdla") return DEngine.venc(dir, rgb, H, W, mean).let { Logs.add("  vae encoder ${W}x$H on the ${if (it == 0) "NPU" else "CPU"}" + if (it < 0) ", failed ($it)" else ""); if (it < 0) it else 0 }
+            if (!loaded) return -1; return runCatching { nFvEnc(a, dir, rgb, H, W, mean) }.getOrDefault(-1) }
+        /** the width [fvEnc] takes is a multiple of this */
+        val fvStep get() = if (arch(Chip.detect()) == "mdla") 16 else 256
         @JvmStatic private external fun nFvEnc(arch: String, dir: String, rgb: FloatArray, H: Int, W: Int, mean: FloatArray): Int
         /** the SDXL runtime LoRA (LoraImport.buildSdxl's folder) for the next generations, "" for none */
         fun xlLora(dir: String) { if (loaded) runCatching { nXlLora(dir) } }

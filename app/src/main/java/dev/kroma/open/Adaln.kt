@@ -71,18 +71,21 @@ class Adaln(private val dir: File, private val lora: File? = null, private val s
      * The inputs of every step: for each timestep, "b<i>_mod" [3 * 3D] (self-attention, cross-attention, MLP) per block and
      * "final_mod" [2D]. A few seconds for ten steps on a phone, on [threads] cores.
      */
-    fun compute(timesteps: FloatArray, threads: Int = 4): List<Map<String, FloatArray>> {
+    fun compute(timesteps: FloatArray, threads: Int = 4): List<Map<String, FloatArray>> = synchronized(ONE) { all(timesteps, threads) }
+    private fun all(timesteps: FloatArray, threads: Int): List<Map<String, FloatArray>> {
         val half = d / 2; val n = timesteps.size
-        val t1 = tensor("t.linear_1.weight"); val t2 = tensor("t.linear_2.weight")
-        val b1 = if (has("t.linear_1.bias")) tensor("t.linear_1.bias") else null; val b2 = if (has("t.linear_2.bias")) tensor("t.linear_2.bias") else null
         val wn = tensor("t.norm.weight")
-        val alora = ArrayList<FloatArray>(); val xs = ArrayList<FloatArray>()
+        val xs = ArrayList<FloatArray>(); val embs = ArrayList<FloatArray>()
         for (t in timesteps) {
             val s = FloatArray(d); for (k in 0 until half) { val a = t * exp(-ln(10000.0) * k / half); s[k] = cos(a).toFloat(); s[half + k] = sin(a).toFloat() }
-            alora.add(linear(t2, rows("t.linear_2.weight"), silu(linear(t1, rows("t.linear_1.weight"), s, b1, null)), b2, null))
+            embs.add(s)
             var m = 0.0; for (v in s) m += v * v; val r = (1.0 / sqrt(m / d + 1e-6)).toFloat()
             xs.add(silu(FloatArray(d) { s[it] * r * wn[it] }))
         }
+        // the two largest weights (66 MB as floats), one after the other and gone before the blocks'
+        fun through(name: String, x: List<FloatArray>): List<FloatArray> { val w = tensor("$name.weight"); val b = if (has("$name.bias")) tensor("$name.bias") else null
+            return x.map { linear(w, rows("$name.weight"), it, b, null) } }
+        val alora = through("t.linear_2", through("t.linear_1", embs).map { silu(it) })
         val out = List(n) { java.util.concurrent.ConcurrentHashMap<String, FloatArray>() }
         // one modulation = its two weights converted once, then every step through them
         fun modulation(prefix: String, loraName: String?, width: Int): List<FloatArray> {
@@ -104,6 +107,8 @@ class Adaln(private val dir: File, private val lora: File? = null, private val s
     }
 
     companion object {
+        /** one computation at a time: two side by side with LoRAs of many ranks hold twice the weights in the Java heap */
+        private val ONE = Any()
         /** The three modulations of a block, as LoRA files name them (adaln_modulation_<kind>). */
         val KINDS = listOf("self_attn", "cross_attn", "mlp")
         /** Every half float as a float: converting 190M weights through a table takes a fraction of the bit arithmetic. */

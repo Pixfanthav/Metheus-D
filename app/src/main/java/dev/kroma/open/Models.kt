@@ -15,7 +15,7 @@ import kotlin.concurrent.thread
 /**
  * The model files and how they get onto the phone.
  *
- * A model server is any static file host with a manifest.json at its root (the maintainers' tools write it; the published one is in the Kroma-Shared repository):
+ * A model server is any static file host with a manifest.json at its root (the maintainers' tools write it; the published one is in the Metheus-Shared repository):
  *   "packs": what the user can tick -- models (at least one is needed) and options -- each with the "groups"
  *            it is made of, so a size can be broken down on screen
  *   "base" : the groups of the files every pack needs (VAE, content classifier, tokenizer)
@@ -190,6 +190,10 @@ class Models(private val ctx: Context) {
         return cm.getNetworkCapabilities(cm.activeNetwork)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
     }
 
+    /** The app's newest version by the saved manifest ("app": {package: {"code", "name", "url"}}): its name and page, or null when this one is as new */
+    fun newerApp(): Pair<String, String>? = manifest()?.optJSONObject("app")?.optJSONObject(BuildConfig.APPLICATION_ID)
+        ?.takeIf { it.optInt("code") > BuildConfig.VERSION_CODE }?.let { it.optString("name") to it.optString("url") }?.takeIf { it.second.startsWith("https://github.com/Pixfanthav/") }
+
     /** Reads the server's manifest and saves it; [offered] and [needed] answer from the saved copy. */
     fun fetchManifest() {
         val text = (URL(viaMirror("$server/manifest.json")).openConnection() as HttpURLConnection).run {
@@ -293,8 +297,8 @@ class Models(private val ctx: Context) {
             throw IllegalStateException(ctx.getString(R.string.storage_unavailable))
         }
         /** where manifest.json is, per NPU generation (Chip.tag): the engine's files are the same for every chip, so one shared repository
-         *  (Kroma-Shared, VAE, filter, tokenizers, translation) whose manifest points at each model's own repository. 8 Gen 1 is not supported. */
-        private const val HUB = "https://huggingface.co/Pixfanthav/Kroma-Shared/resolve/main"
+         *  (Metheus-Shared, VAE, filter, tokenizers, translation) whose manifest points at each model's own repository. 8 Gen 1 is not supported. */
+        private const val HUB = "https://huggingface.co/Pixfanthav/Metheus-Shared/resolve/main"
         val SERVERS = mapOf("8gen1" to "", "8gen2" to HUB, "8gen3" to HUB, "8elite" to HUB, "8elite_gen5" to HUB, "dimensity" to HUB)
     }
 }
