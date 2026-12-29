@@ -60,7 +60,7 @@ class AnimaGen(
     private fun encodeCached(prompt: String, qtok: QwenTok): FloatArray {
         val te = File(adir, "kte/kte_l0.w").takeIf { it.exists() } ?: File(adir, "te/qwen3_te.onnx")
         val dir = File(adir, "ctx_cache")
-        val key = java.security.MessageDigest.getInstance("SHA-256").digest("$prompt|${te.length()}|${te.lastModified()}".toByteArray()).joinToString("") { "%02x".format(it) }.take(32)
+        val key = java.security.MessageDigest.getInstance("SHA-256").digest("2|$prompt|${te.length()}|${te.lastModified()}".toByteArray()).joinToString("") { "%02x".format(it) }.take(32)
         val f = File(dir, "$key.f32")
         if (f.length() == CTX * 1024 * 4L) runCatching {
             val a = FloatArray(CTX * 1024); ByteBuffer.wrap(f.readBytes()).order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer().get(a)

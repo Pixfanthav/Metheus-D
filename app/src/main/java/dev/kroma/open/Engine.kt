@@ -12,6 +12,7 @@ class Engine private constructor(private var h: Long, private val isMdla: Boolea
     fun step(patches: FloatArray, ctx: FloatArray, cos: FloatArray, sin: FloatArray, kvalid: Int, mods: FloatArray, fmod: FloatArray, res: FloatArray) {
         val e = if (isMdla) DEngine.step(h, patches, ctx, cos, sin, kvalid, mods, fmod, res)
                 else nStep(h, patches, ctx, cos, sin, kvalid, mods, fmod, res)
+        if (isMdla) DEngine.notes().forEach { Logs.add("  npu: $it") }
         if (e == -99) throw InterruptedException("stopped after a block")
         if (e != 0) error("engine step failed: ${Engine.why(e)}")
     }
@@ -565,6 +566,7 @@ class Engine private constructor(private var h: Long, private val isMdla: Boolea
         }
         fun step(seq: java.nio.FloatBuffer, tvec: java.nio.FloatBuffer, cos: java.nio.FloatBuffer, sin: java.nio.FloatBuffer, ka: Int, kb: Int, ka2: Int, kb2: Int) {
             val e = if (isMdla) DEngine.k2Step(h, seq, tvec, cos, sin, ka, kb, ka2, kb2) else nK2Step(h, seq, tvec, cos, sin, ka, kb, ka2, kb2)
+            if (isMdla) DEngine.notes().forEach { Logs.add("  npu: $it") }
             if (e == -99) throw InterruptedException("stopped after a block")
             if (e != 0) error("engine step failed: ${Engine.why(e)}")
         }

@@ -118,7 +118,7 @@ enum class Chip(val tag: String, val arch: String, val socs: Map<String, String>
     SMALL73("8gen2", "v73", linkedMapOf("SM8635" to "Snapdragon 8s Gen 3", "SM7675" to "Snapdragon 7+ Gen 3",
         "SM7750" to "Snapdragon 7 Gen 4"), setOf("SM8635")),   // 8s Gen 3 out of beta (0.11.3); 7+ Gen 3 and 7 Gen 4 still trial
     /** MediaTek Dimensity flagships: the MDLA in fp16 through the device's own NeuronAdapter (opened at run time). */
-    DIMENSITY("dimensity", "mdla", linkedMapOf("MT6989" to "Dimensity 9300 / 9300+", "MT6991" to "Dimensity 9400 / 9400+", "MT6993" to "Dimensity 9500"), setOf("MT6989", "MT6991", "MT6993"));
+    DIMENSITY("dimensity", "mdla", linkedMapOf("MT6989" to "Dimensity 9300 / 9300+", "MT6991" to "Dimensity 9400 / 9400+ / 9500s", "MT6993" to "Dimensity 9500"), setOf("MT6989", "MT6991", "MT6993"));
 
     /** a chip on which only Anima is offered, as a trial ([SMALL73]): 7+ Gen 3, 7 Gen 4. 8s Gen 3 is offered what 8s Gen 4 is ([noFp16]) */
     val animaOnly get() = this == SMALL73 && soc != "SM8635"

@@ -11,6 +11,19 @@ static int read_exact(const char *path, void *buf, size_t bytes);
 static int kd_write_file_atomic(const char *path, const void *buf, size_t len);
 static uint64_t hash_f32(const float *p, size_t n);
 
+/* ---------------- Lines for the app's log ---------------- */
+static char g_notes[6000];
+static pthread_mutex_t g_notes_lock = PTHREAD_MUTEX_INITIALIZER;
+static void kd_note(const char *f, ...) {
+    char t[400];
+    va_list a; va_start(a, f); vsnprintf(t, sizeof(t), f, a); va_end(a);
+    LOGI("%s", t);
+    pthread_mutex_lock(&g_notes_lock);
+    const size_t n = strlen(g_notes);
+    if (n + strlen(t) + 2 < sizeof(g_notes)) snprintf(g_notes + n, sizeof(g_notes) - n, "%s\n", t);
+    pthread_mutex_unlock(&g_notes_lock);
+}
+
 /* ---------------- One graph kept on the disk ---------------- */
 typedef int (*KdBuildFn)(void *arg, NeuronModel **m, int *n_ops, int32_t **op_codes);
 static void kd_exec_drop(void);
@@ -91,7 +104,7 @@ static KdBind kd_vals(const uint16_t *v, int n) { return (KdBind){ NULL, v, 0, (
 enum { KD_KEPT = 48 };
 static struct { NeuronCompilation *c; uint64_t key; NeuronExecution *x; NeuronModel *m; NeuronCompilation *g; } g_kept[KD_KEPT];
 static const NeuronAPI *g_kept_api;
-static int g_keep = 0;
+static int g_keep = 0, g_alone = 0;      /* g_alone: no runs are kept on this phone */
 static void kd_exec_drop(void) {
     for (int i = 0; i < KD_KEPT; i++) {
         if (g_kept[i].x) g_kept_api->Execution_free(g_kept[i].x);
@@ -126,12 +139,12 @@ static int kd_exec(NeuronAPI *api, NeuronCompilation *c, const char *name, const
         } else {
             NeuronModel *m = NULL;
             NeuronCompilation *g = at >= 0 && others ? kd_again(api, c, &m) : NULL;
+            if (at >= 0 && others && !g) { kd_note("%s: no copy of the graph, runs are not kept", name); kd_exec_drop(); g_keep = 0; g_alone = 1; at = -1; }
             r = api->Execution_create(g ? g : c, &x);
             if (!r && api->Execution_setBoostHint) api->Execution_setBoostHint(x, 100);
             if (!r && api->Execution_setPreference) api->Execution_setPreference(x, ANEURALNETWORKS_PREFER_SUSTAINED_SPEED);
             for (int i = 0; i < ni && !r; i++) r = kd_bind_in(api, x, i, in + i);
             for (int i = 0; i < no && !r; i++) r = api->Execution_setOutputFromMemory(x, i, NULL, out[i].mem, out[i].off, out[i].bytes);
-            if (others && !g) at = -1;
             if (at >= 0) { g_kept_api = api; g_kept[at].c = c; g_kept[at].key = key; g_kept[at].x = x; g_kept[at].m = m; g_kept[at].g = g; }
         }
         for (int i = 0; i < ni && !r; i++) if (in[i].cpu) *in[i].cpu = 0;
@@ -149,7 +162,7 @@ static int kd_exec(NeuronAPI *api, NeuronCompilation *c, const char *name, const
 }
 
 /* ---------------- The heads ---------------- */
-enum { KD_HD_GROUPS = 16, KD_HD_STATES = 2, KD_HD_THREADS = 8 };
+enum { KD_HD_GROUPS = 16, KD_HD_STATES = 2, KD_HD_THREADS = 8, KD_HD_WRONG = -21 };
 #define KD_HD_ROOM 5.5f
 typedef struct {
     NeuronAPI *api;
@@ -163,7 +176,10 @@ typedef struct {
     /* a text's (and size's) last step: log of the sum of exponentials by block, head and row */
     struct { uint64_t key, first; float *r; uint8_t *have; int used, steps; } st[KD_HD_STATES];
     float *r1; int has1;            /* the numbers after the first step of the last picture: the next one's first step begins with them */
-    int cur, clock, rows_fixed, exact_runs;
+    int cur, clock, rows_fixed, exact_runs, fast_runs;
+    int strict;                     /* the caller has another way when the exact graph is not right either */
+    int test, wrong;                /* test: the runs are held against the CPU until a step of the fast graph came out right (kept in ok); wrong: those that did not */
+    char ok[800];
 } KdHeads;
 
 /* The keys in two parts over 6144 rows */
@@ -233,7 +249,14 @@ static int kd_heads_open(KdHeads *h, NeuronAPI *api, CreateFromAHWB_t mk, const 
     { const int u = kd_read_knob(dir, "KD_HG", kd_is61(api) && H == 24 ? (L > 5120 ? 4 : 12) : 0); if (u > 0) h->heads = u; }
     h->groups = H / h->heads;
     if (h->groups > KD_HD_GROUPS || h->groups * h->heads != H) { kd_heads_close(h); return -1; }
+    char known = 0;
+    snprintf(h->ok, sizeof(h->ok), "%s/%s_%s_l1%u_ok%d_l%d%s", dir, name, api->mdla_tag, l1_kb, h->heads, L, end);
+    if (read_exact(h->ok, &known, 1) || known < '0' || known > '2') known = 0;
+    h->test = !known && kd_read_knob(dir, "KD_TEST", !kd_parts_known(api));
+    if (known == '2') { kd_exec_drop(); g_keep = 0; g_alone = 1; }
+    if (known) kd_note("heads %d x %d: %s", h->heads, L, known == '1' ? "both graphs" : known == '2' ? "both graphs, no runs kept" : "the exact graph only");
     for (int fast = 0; fast < 2; fast++) {
+        if (fast && known == '0') { h->fast = 0; break; }
         KdHeadsArg a = { api, (uint32_t)L, (uint32_t)h->heads, nq, G, fast };
         char path[800], what[48];
         snprintf(what, sizeof(what), "heads%s %d x %d", fast ? " fast" : "", h->heads, L);
@@ -270,7 +293,7 @@ static void kd_heads_step(KdHeads *h, uint64_t key, uint64_t first) {
     while (i < KD_HD_STATES && h->st[i].key != key) i++;
     if (i == KD_HD_STATES) { i = h->st[0].used <= h->st[1].used ? 0 : 1; h->st[i].key = key; h->st[i].steps = 0; }
     h->cur = i;
-    h->rows_fixed = h->exact_runs = 0;
+    h->rows_fixed = h->exact_runs = h->fast_runs = 0;
     if (!h->st[i].r) h->st[i].r = (float *)malloc(n);
     if (!h->st[i].have) h->st[i].have = (uint8_t *)calloc(runs, 1);
     if (!h->st[i].r || !h->st[i].have) return;
@@ -343,6 +366,39 @@ static int kd_heads_fix(KdHeads *h, int i, float *r, const int32_t *list, int n)
     for (int j = 0; j < 4; j++) if (p[j]) kd_unlock(m[j]);
     return e ? -3 : 0;
 }
+/* How far some rows of run i are from the CPU's from the same queries, keys and values, as a share of their power (they are the CPU's after it); below 0: not known */
+static double kd_heads_apart(KdHeads *h, int i) {
+    enum { N = 48 };
+    const int L = h->L, hd = h->heads;
+    int32_t list[N]; int n = 0;
+    for (int t = 0, j = 0; n < N && j < 4 * L; j++, t = (t + 37) % L) if (h->valid[t]) { list[n] = (n % hd) * L + t; n++; }
+    float *was = (float *)malloc((size_t)N * 128 * 4), *r = (float *)malloc((size_t)hd * L * 4);
+    double d = 0.0, z = 0.0;
+    int ok = 0;
+    void *p = NULL;
+    if (n && was && r && !kd_lock(&h->ao[i], AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN, &p) && p) {
+        for (int j = 0; j < n; j++) for (int c = 0; c < 128; c++) was[j * 128 + c] = h2f(((const uint16_t *)p)[((size_t)(list[j] % L) * hd + list[j] / L) * 128 + c]);
+        kd_unlock(&h->ao[i]);
+        p = NULL;
+        if (!kd_heads_fix(h, i, r, list, n) && !kd_lock(&h->ao[i], AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN, &p) && p) {
+            for (int j = 0; j < n; j++) for (int c = 0; c < 128; c++) {
+                const double v = h2f(((const uint16_t *)p)[((size_t)(list[j] % L) * hd + list[j] / L) * 128 + c]), u = v - was[j * 128 + c];
+                d += u * u; z += v * v;
+            }
+            kd_unlock(&h->ao[i]);
+            ok = 1;
+        }
+    }
+    free(was); free(r);
+    return !ok ? -1.0 : isfinite(d) && z > 0.0 ? d / z : 1e9;
+}
+/* Whether run i of a block, just made by the fast or the exact graph, is right */
+static int kd_heads_right(KdHeads *h, int block, int i, int fast) {
+    const double d = kd_heads_apart(h, i);
+    if (d <= 0.01) return 1;
+    if (h->wrong++ < 6) kd_note("heads %d x %d, %s graph, block %d run %d: %.1e from the CPU's%s", h->heads, h->L, fast ? "fast" : "exact", block, i, d, g_keep ? ", runs kept" : "");
+    return 0;
+}
 /* The attention of a block: g -> ao */
 static int kd_heads_run(KdHeads *h, int block, double *ms) {
     const size_t n = (size_t)h->heads * h->L;
@@ -376,15 +432,31 @@ static int kd_heads_run(KdHeads *h, int block, double *ms) {
                 const int e2 = bad ? kd_heads_fix(h, i, r, list, bad) : 0;
                 if (e2) { free(list); return e2; }
                 h->rows_fixed += bad;
+                h->fast_runs++;
                 done = 1;
             }
             free(list);
+            if (done && h->test && !kd_heads_right(h, block, i, 1)) {      /* once more with no runs kept, then without this graph */
+                const char c = '0';
+                done = 0; h->fast_runs = 0;
+                if (g_keep) { kd_exec_drop(); g_keep = 0; g_alone = 1; }
+                else { h->fast = h->test = 0; kd_write_file_atomic(h->ok, &c, 1); kd_note("heads %d x %d: the exact graph only from now on", h->heads, h->L); }
+            }
         }
         if (done) continue;
         out[2] = kd_mem(&h->mx, n * 2);
         const int e = kd_exec(h->api, h->cmp[0], "heads", in, 4, out, 3, ms);
         if (e) return e;
         h->exact_runs++;
+        if (h->test && !kd_heads_right(h, block, i, 0)) {
+            int e1 = 0, right = 0;
+            if (g_keep) {
+                kd_exec_drop(); g_keep = 0; g_alone = 1;
+                e1 = kd_exec(h->api, h->cmp[0], "heads", in, 4, out, 3, ms);
+                right = !e1 && kd_heads_right(h, block, i, 0);
+            }
+            if (e1 || (!right && h->strict)) return e1 ? e1 : KD_HD_WRONG;
+        }
         p = NULL;
         if (!r || !hv || kd_lock(&h->sum[i], AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN, &p) || !p) continue;
         if (kd_lock(&h->mx, AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN, &q) || !q) { kd_unlock(&h->sum[i]); continue; }
@@ -392,6 +464,12 @@ static int kd_heads_run(KdHeads *h, int block, double *ms) {
         kd_unlock(&h->mx);
         kd_unlock(&h->sum[i]);
         *hv = 1;
+    }
+    if (h->test && block == h->blocks - 1 && h->fast_runs * 2 >= h->blocks * h->groups) {
+        const char c = g_alone ? '2' : '1';
+        h->test = 0;
+        kd_write_file_atomic(h->ok, &c, 1);
+        kd_note("heads %d x %d: a step of the fast graph is right%s", h->heads, h->L, g_keep ? ", runs kept" : "");
     }
     return 0;
 }

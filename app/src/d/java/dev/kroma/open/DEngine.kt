@@ -29,6 +29,9 @@ object DEngine {
              kvalid: Int, mods: FloatArray, fmod: FloatArray, res: FloatArray): Int =
         watched { nStep(h, patches, ctx, cos, sin, kvalid, mods, fmod, res) }
 
+    /** what the library noted since the last call: the graphs a size runs by, and those that did not come out right */
+    fun notes(): List<String> = if (!loaded) emptyList() else runCatching { nNotes().lines().filter { it.isNotBlank() } }.getOrDefault(emptyList())
+
     /** the LoRA set ([LoraSet]) added to the weights as each block is read; the Linears it changes, or a negative code */
     fun lora(h: Long, set: File): Int = if (h == 0L || !loaded) -4 else nLora(h, set.absolutePath)
     fun progress(h: Long): Int = if (h != 0L) nProgress(h) else 0
@@ -79,6 +82,7 @@ object DEngine {
     @JvmStatic private external fun nClose(h: Long)
     @JvmStatic private external fun nAbort(v: Int)
     @JvmStatic private external fun nMaking(): Boolean
+    @JvmStatic private external fun nNotes(): String
     @JvmStatic private external fun nKteOpen(dir: String): Long
     @JvmStatic private external fun nKteEncode(h: Long, emb: String, ids: IntArray, out: FloatArray): Int
     @JvmStatic private external fun nKteClose(h: Long)

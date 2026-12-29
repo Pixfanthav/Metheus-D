@@ -28,6 +28,7 @@
 #include <math.h>
 #include <pthread.h>
 #include <stdatomic.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1083,6 +1084,7 @@ typedef struct {
     int cur_T, cur_mask;
     /* the block in graphs of their own (split: the real rows they are ready for, cur_T with the padding; 0 the one graph): queries, keys and values; the attention; the rest */
     int split, no_split;
+    int look, looked, once;      /* the rows whose small graphs are still to be compared with the one graph, 0 none; looked: not again; once: a first step was */
     NeuronModel *mdl_s[2];
     NeuronCompilation *cmp_s[2];
     KdHeads hd;
@@ -1181,9 +1183,51 @@ static void *kd_parts_fn(void *a_) {
     free(raw);
     return NULL;
 }
+/* A file opened for reads past the page cache, or -1: only when pages read that way are the ones the usual read gives, looked at in every file. A folder where they were not is not
+ * asked again. fd: the same file opened as usual */
+static int kd_open_direct(const char *p, int fd) {
+    static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    static uint64_t no[16];
+    static int nno, said;
+    const char *sl = strrchr(p, '/');
+    uint64_t dh = 1469598103934665603ull;
+    for (const char *c = p; sl && c < sl; c++) dh = (dh ^ (uint8_t)*c) * 1099511628211ull;
+    pthread_mutex_lock(&mu);
+    int known = 0;
+    for (int i = 0; i < nno; i++) known |= no[i] == dh;
+    pthread_mutex_unlock(&mu);
+    struct stat st;
+    if (known || fd < 0 || fstat(fd, &st) || st.st_size < 4096) return -1;
+    const int fo = open(p, O_RDONLY | O_CLOEXEC | O_DIRECT);
+    uint8_t *b = NULL;
+    if (fo < 0) return -1;
+    if (posix_memalign((void **)&b, 4096, 8192)) { close(fo); return -1; }
+    const uint64_t pages = (uint64_t)st.st_size / 4096;
+    int same = 0, bad = 0;
+    for (int i = 0; i < 12 && same < 2 && !bad; i++) {
+        const off_t at = (off_t)(pages * (uint64_t)(2 * i + 1) / 24 * 4096);
+        if (pread(fd, b, 4096, at) != 4096) { bad = 1; break; }
+        int z = 1;
+        for (int j = 0; j < 4096 && z; j++) z = !b[j];
+        if (z) continue;
+        memset(b + 4096, 0, 4096);
+        if (pread(fo, b + 4096, 4096, at) != 4096 || memcmp(b, b + 4096, 4096)) bad = 1; else same++;
+    }
+    free(b);
+    pthread_mutex_lock(&mu);
+    if (bad && nno < 16) no[nno++] = dh;
+    const int say = !(said & (bad ? 1 : 2));
+    said |= bad ? 1 : 2;
+    pthread_mutex_unlock(&mu);
+    if (say) kd_note(bad ? "files: read through the page cache, past it they come out wrong here" : "files: read past the page cache");
+    if (!bad && same) return fo;
+    close(fo);
+    return -1;
+}
 static int kd_read_parts(const char *path, const KdPart *p, int n) {
-    KdParts a = { .fd = open(path, O_RDONLY | O_CLOEXEC), .direct = open(path, O_RDONLY | O_CLOEXEC | O_DIRECT), .n = n, .p = p };
-    if (a.fd < 0) { if (a.direct >= 0) close(a.direct); return -1; }
+    KdParts a = { .fd = open(path, O_RDONLY | O_CLOEXEC), .direct = -1, .n = n, .p = p };
+    if (a.fd < 0) return -1;
+    a.direct = kd_open_direct(path, a.fd);
     pthread_t th[KD_READERS]; int nt = 0;
     while (nt < KD_READERS - 1 && pthread_create(&th[nt], NULL, kd_parts_fn, &a) == 0) nt++;
     kd_parts_fn(&a);
@@ -1579,24 +1623,36 @@ static void deng_split_free(DEng *e) {
     e->split = 0;
 }
 enum { KD_AN_PAD = 256 };      /* the most rows kd_heads_pad adds to a picture's */
+/* What the comparison of the small graphs for T rows with the one graph said, kept beside them: 1 the same, 2 the same when no runs are kept, 0 not, -1 none yet */
+static void deng_known_path(const DEng *e, int T, char *p, size_t n) { snprintf(p, n, "%s/kd_anima_%s_l1%u_like_t%d_v8.bin", e->dir, e->api.mdla_tag, e->l1_kb, T); }
+static int deng_known(const DEng *e, int T) {
+    char p[800], c = 0;
+    deng_known_path(e, T, p, sizeof(p));
+    return read_exact(p, &c, 1) || c < '0' || c > '2' ? -1 : c - '0';
+}
 /* The small graphs for valid rows, all or none */
 static int deng_split_ensure(DEng *e, int valid) {
-    if (e->split == valid) return 0;
+    if (e->split == valid && !e->no_split) return 0;
     if (e->no_split || e->use_w8a16 || e->mlp_f != KD_AN_NF || valid < 1024 || valid > e->T || !kd_read_knob(e->dir, "KD_SPLIT", kd_parts_known(&e->api) || kd_is55(&e->api) || kd_is61(&e->api))) return -1;
     const int base = (valid + 3) & ~3, add = kd_heads_pad(base, e->l1_kb), T = base + add;
     if (add < 0 || T > e->T + KD_AN_PAD) return -1;
+    const int known = deng_known(e, T);
+    if (known == 0) return -1;
+    if (known == 2) { kd_exec_drop(); g_keep = 0; g_alone = 1; }
     if (e->split && e->hd.L == T) { e->split = valid; return 0; }
     deng_split_free(e);
     const double t0 = now_ms();
     int r = kd_heads_open(&e->hd, &e->api, e->createAHWB, e->dir, "kd_anima", "_v8.bin", e->l1_kb, T, 16, e->nb);
+    e->hd.strict = 1;
     for (int i = 0; i < 2 && !r; i++) {
         KdAnimaArg a = { &e->api, (uint32_t)T, (uint32_t)e->C, e->l1_kb, (uint32_t)e->hd.heads, kd_read_knob(e->dir, i ? "KD_PR" : "KD_PQ", i && kd_is61(&e->api) ? 1 : T >= 2048 ? 4 : 2), i };
         char path[800];
         snprintf(path, sizeof(path), "%s/kd_anima_%s_l1%u_%s_t%d_c%d_a%d_v8.bin", e->dir, e->api.mdla_tag, e->l1_kb, i ? "o" : "q", T, e->C, e->hd.heads);
         r = kd_graph(&e->api, path, i ? "rest" : "qkv", e->l1_kb, 1, deng_split_build, &a, &e->mdl_s[i], &e->cmp_s[i]);
     }
-    if (r) { deng_split_free(e); e->no_split = 1; LOGI("anima: %d rows go through one graph (%d)", valid, r); return r; }
+    if (r) { deng_split_free(e); e->no_split = 1; kd_note("anima: %d rows go through one graph (%d)", valid, r); return r; }
     e->split = valid; e->cur_T = T; e->cur_mask = 0;
+    e->look = known < 0 && !e->looked && kd_read_knob(e->dir, "KD_LOOK", !kd_parts_known(&e->api)) ? T : 0;
     e->last_compile_ms = now_ms() - t0; e->cache_hit = e->last_compile_ms < 2000.0;
     if (e->cmp) { e->api.Compilation_free(e->cmp); e->cmp = NULL; }
     if (e->mdl) { e->api.Model_free(e->mdl); e->mdl = NULL; }
@@ -1630,7 +1686,7 @@ static int deng_split_run(DEng *e, int block, int k, int w_slot, double *ms) {
 
 /* valid: the picture's rows; want_T, want_mask: how the one graph would take them */
 static int deng_ensure_graph(DEng *e, int valid, int want_T, int want_mask) {
-    const int keep = kd_read_knob(e->dir, "KD_KEEP", (kd_is55(&e->api) || (kd_is61(&e->api) && g_heap)) && (g_keep || read_mem_avail_mb() > 4500));
+    const int keep = !g_alone && kd_read_knob(e->dir, "KD_KEEP", (kd_is55(&e->api) || (kd_is61(&e->api) && g_heap)) && (g_keep || read_mem_avail_mb() > 4500));
     if (keep != g_keep) { kd_exec_drop(); g_keep = keep; }
     if (deng_split_ensure(e, valid) == 0) return 0;
     if (e->split) deng_split_free(e);
@@ -1962,10 +2018,73 @@ static int deng_step_impl(
     double final_ms = now_ms() - tf0;
 
     e->step_count++;
+    { static int was = -1;
+      const int way = (e->split ? 1 : 0) | (g_keep ? 2 : 0) | (e->split && e->hd.fast ? 4 : 0) | (e->cur_T << 3);
+      if (way != was || e->step_count < 3) kd_note("anima: %d rows by %s%s%s, %d fast and %d exact runs, %d rows by the CPU, %.0f ms a block", e->cur_T, e->split ? "small graphs" : "one graph",
+          e->split && !e->hd.fast ? " (exact only)" : "", g_keep ? ", runs kept" : "", e->split ? e->hd.fast_runs : 0, e->split ? e->hd.exact_runs : 0, e->split ? e->hd.rows_fixed : 0, mdla_ms / nb);
+      was = way; }
     LOGI("anima step (T=%d + %d mask=%d, %d exact runs, %d rows by the CPU): total %.2fs (mdla %.2fs = %.1f ms/blk, io_wait %.1f ms, embed %.1f ms, final %.1f ms) | avail=%lld MB rss=%lld MB",
          T, pad, e->cur_mask, e->hd.exact_runs, e->hd.rows_fixed, (now_ms() - ts0) / 1e3, mdla_ms / 1e3, mdla_ms / nb, wait_ms, embed_ms, final_ms,
          read_mem_avail_mb(), read_rss_mb());
     if (e->lora) kd_anima_lora_log_step(e->lora, e->step_lora_ms, e->step_lora_blks, e->w_slots);
+    return 0;
+}
+
+/* How far a is from b, as a share of b's power */
+static double deng_apart(const float *a, const float *b, size_t n) {
+    double d = 0.0, z = 0.0;
+    for (size_t i = 0; i < n; i++) { const double u = (double)a[i] - b[i]; d += u * u; z += (double)b[i] * b[i]; }
+    return isfinite(d) && z > 0.0 ? d / z : 1e9;
+}
+/* A step; the first with small graphs new to this phone, and the first where the fast one of the heads ran, are also made by the one graph, whose result is given, and the small
+ * ones serve only where the two agree: as they are, or else with no runs kept */
+static int deng_step(
+    DEng *e, const float *pat, const float *ctx, const float *cs, const float *sn,
+    int kvalid, const float *mods, const float *fmod, float *res
+) {
+    int r = deng_step_impl(e, pat, ctx, cs, sn, kvalid, mods, fmod, res);
+    if (r == KD_HD_WRONG && e->split) {      /* the one graph from here on */
+        const char c = '0';
+        char p[800];
+        deng_known_path(e, e->hd.L, p, sizeof(p));
+        kd_write_file_atomic(p, &c, 1);
+        e->look = 0; e->looked = 1; e->no_split = 1;
+        r = deng_step_impl(e, pat, ctx, cs, sn, kvalid, mods, fmod, res);
+    }
+    const int T = e->look, kept = g_keep;
+    const size_t n = (size_t)e->split * 64;
+    const double most = 0.05;
+    const int fast = e->hd.fast_runs > 0 || !e->hd.fast;
+    if (!T || !e->split || r == -99 || (!r && e->once && !fast)) return r;
+    e->look = 0; e->once = 1;
+    float *a = (float *)malloc((size_t)e->T * 64 * 4);
+    if (!a) return r;
+    if (!r) memcpy(a, res, n * 4);
+    e->no_split = 1;
+    const int r1 = deng_step_impl(e, pat, ctx, cs, sn, kvalid, mods, fmod, res);
+    if (r1) {      /* nothing to compare with */
+        e->looked = 1;
+        if (!r) { memcpy(res, a, n * 4); e->no_split = 0; }
+        free(a);
+        return r1 == -99 ? r1 : r;
+    }
+    double d = r ? 1e9 : deng_apart(a, res, n), d2 = -1.0;
+    char c = d <= most ? '1' : '0';
+    if (c == '0' && (kept || g_keep)) {
+        kd_exec_drop(); g_keep = 0; g_alone = 1; e->no_split = 0;
+        const int r2 = deng_step_impl(e, pat, ctx, cs, sn, kvalid, mods, fmod, a);
+        if (r2 == -99) { free(a); return r2; }
+        r = r2;
+        d2 = r2 || !e->split ? 1e9 : deng_apart(a, res, n);
+        if (d2 <= most) c = '2';
+    } else if (c == '1' && g_alone) c = '2';
+    free(a);
+    kd_note("anima: small graphs for %d rows against the one graph: %.2e apart, %.2e with no runs kept (%d): %s", T, d, d2, r, c == '1' ? "used" : c == '2' ? "used, no runs kept" : "not used");
+    char p[800];
+    deng_known_path(e, T, p, sizeof(p));
+    e->looked = c == '0' || (fast && d <= most);
+    if (e->looked && (!r || r == -7)) kd_write_file_atomic(p, &c, 1);
+    e->no_split = c == '0';
     return 0;
 }
 
@@ -2016,7 +2135,7 @@ JNIEXPORT jint JNICALL Java_dev_kroma_open_DEngine_nStep(
     float *fmod = (*env)->GetFloatArrayElements(env, jfmod, NULL);
     float *res  = (*env)->GetFloatArrayElements(env, jres, NULL);
 
-    int r = deng_step_impl(e, pat, ctx, cs, sn, kvalid, mods, fmod, res);
+    int r = deng_step(e, pat, ctx, cs, sn, kvalid, mods, fmod, res);
 
     (*env)->ReleaseFloatArrayElements(env, jpat,  pat,  JNI_ABORT);
     (*env)->ReleaseFloatArrayElements(env, jctx,  ctx,  JNI_ABORT);
@@ -2039,6 +2158,15 @@ JNIEXPORT void JNICALL Java_dev_kroma_open_DEngine_nClose(JNIEnv *env, jclass cl
     deng_free((DEng *)(intptr_t)jh);
 }
 
+/* The lines since the last call */
+JNIEXPORT jstring JNICALL Java_dev_kroma_open_DEngine_nNotes(JNIEnv *env, jclass cls) {
+    (void)cls;
+    char t[sizeof(g_notes)];
+    pthread_mutex_lock(&g_notes_lock);
+    memcpy(t, g_notes, sizeof(t)); g_notes[0] = 0;
+    pthread_mutex_unlock(&g_notes_lock);
+    return (*env)->NewStringUTF(env, t);
+}
 JNIEXPORT jboolean JNICALL Java_dev_kroma_open_DEngine_nMaking(JNIEnv *env, jclass cls) {
     (void)env; (void)cls;
     return atomic_load(&g_making) != 0;

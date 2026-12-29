@@ -1085,7 +1085,7 @@ static KdKlein *kd_klein_open_impl(const char *dir, const char *wdir, int nb, in
     if (neuron_api_load(&e->api) != 0 || !e->api.mdla) {
         LOGE("klein neuron_api_load failed"); free(e); return NULL;
     }
-    kd_exec_drop(); g_keep = kd_read_knob(e->dir, "KD_KEEP", 0); g_heap = kd_heap_there(&e->api, e->dir);
+    kd_exec_drop(); g_keep = !g_alone && kd_read_knob(e->dir, "KD_KEEP", 0); g_heap = kd_heap_there(&e->api, e->dir);
     e->createAHWB = (CreateFromAHWB_t)dlsym(e->api.lib, "NeuronMemory_createFromAHardwareBuffer");
     if (!e->createAHWB) { LOGE("klein missing createFromAHWB"); free(e); return NULL; }
 
